@@ -54,7 +54,11 @@ static inline uint32_t GCN_CLZ32(uint32_t v) { return v ? (uint32_t)__builtin_cl
    setjmp/longjmp save and restore the signal mask, a syscall per switch, so the mask-free
    _setjmp/_longjmp are used there. Windows' pair never touches a signal mask, and its CRT
    has no _longjmp. Expand where <setjmp.h> is included. */
-#if defined(_WIN32)
+#if defined(__MINGW32__)
+/* A null frame makes the CRT's longjmp restore registers without an SEH unwind. */
+#define GCN_SETJMP(b) _setjmp((b), 0)
+#define GCN_LONGJMP(b, v) longjmp(b, v)
+#elif defined(_WIN32)
 #define GCN_SETJMP(b) setjmp(b)
 #define GCN_LONGJMP(b, v) longjmp(b, v)
 #else

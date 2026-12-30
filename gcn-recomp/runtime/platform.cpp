@@ -1,4 +1,7 @@
 // Host OS services: POSIX and Windows implementations of platform.h.
+#if defined(__MINGW32__) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0A00
+#endif
 #include "platform.h"
 #include <cctype>
 #include <chrono>
@@ -21,6 +24,46 @@
 #include <dbghelp.h>
 #include <io.h>
 #include <process.h>
+
+void plat_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    struct Timer {
+        HANDLE h = nullptr;
+        bool fine = false;
+        Timer() {
+            // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: Windows 10 1803 and later.
+            h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+            fine = h != nullptr;
+            if (!h) h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        ~Timer() { if (h) CloseHandle(h); }
+    };
+    static thread_local Timer t;
+    // Without the fine timer, and for the timed waits elsewhere: a 1 ms system tick.
+    static const bool period = [] {
+        HMODULE m = LoadLibraryA("winmm.dll");
+        using Fn = UINT(WINAPI*)(UINT);
+        Fn fn = m ? (Fn)(void*)GetProcAddress(m, "timeBeginPeriod") : nullptr;
+        return fn && fn(1) == 0;
+    }();
+    (void)period;
+    LARGE_INTEGER f, now;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&now);
+    const int64_t until = now.QuadPart + (int64_t)((double)ns * f.QuadPart / 1e9);
+    // The timer takes most of it; the last stretch is yielded away.
+    const int64_t margin = t.fine ? 600000 : 2000000;
+    if (t.h && ns > margin) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(ns - margin) / 100;
+        if (SetWaitableTimer(t.h, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(t.h, 100);
+    }
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= until) return;
+        SwitchToThread();
+    }
+}
 
 void* plat_reserve(size_t size, void*) {
     return VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
@@ -159,6 +202,7 @@ PlatFile* plat_open_read(const char* path) {
     if (h == INVALID_HANDLE_VALUE) return nullptr;
     return new PlatFile{h};
 }
+void plat_close(PlatFile* f) { if (f) { CloseHandle(f->h); delete f; } }
 
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
     if (!f) return false;
@@ -319,6 +363,10 @@ bool plat_readable(const char* path) { return path && *path && access(path, R_OK
 
 bool plat_replace_file(const char* from, const char* to) { return rename(from, to) == 0; }
 
+void plat_sleep_ns(int64_t ns) {
+    if (ns > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
 struct PlatFile { int fd; };
 
 PlatFile* plat_open_read(const char* path) {
@@ -326,6 +374,7 @@ PlatFile* plat_open_read(const char* path) {
     if (fd < 0) return nullptr;
     return new PlatFile{fd};
 }
+void plat_close(PlatFile* f) { if (f) { close(f->fd); delete f; } }
 
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len) {
     if (!f) return false;
@@ -362,7 +411,10 @@ static long current_tid() {
 static void set_thread_name(const char* name) {
 #if defined(_WIN32)
     wchar_t w[64];
-    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)) SetThreadDescription(GetCurrentThread(), w);
+    // Looked up at run time: MinGW's headers lack it, and Windows before 10 1607 does too.
+    using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static const Fn fn = (Fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadDescription");
+    if (fn && MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64)) fn(GetCurrentThread(), w);
 #elif defined(__APPLE__)
     pthread_setname_np(name);
 #else

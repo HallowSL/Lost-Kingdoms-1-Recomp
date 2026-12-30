@@ -402,7 +402,14 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 extern volatile uint64_t g_vcount;
 extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
+#ifdef GCN_EDGEPROF
+/* A profiling build: how often each back edge is taken. */
+typedef struct { const char* fn; uint64_t line, n, pad; } EdgeSite;
+#define IRQ_CHECK() do { static EdgeSite edge_ __attribute__((section("edgesites"), used, aligned(32))) = {__func__, __LINE__, 0, 0}; edge_.n++; \
+    if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+#else
 #define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+#endif
 /* The OS idle spin (tables/idle.txt): nothing will change until the next event, so the
    runtime may skip guest time forward to it, and sleep the host meanwhile. */
 void idle_hint(CPU* c);

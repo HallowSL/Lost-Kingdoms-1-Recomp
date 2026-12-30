@@ -99,7 +99,7 @@ function(_gcn_sdl2_shared out_target)
                 -DCMAKE_BUILD_TYPE=${_config} -DCMAKE_INSTALL_PREFIX=${_prefix}
                 -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
                 -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF)
-      foreach(v CMAKE_MAKE_PROGRAM CMAKE_RC_COMPILER CMAKE_MSVC_RUNTIME_LIBRARY)
+      foreach(v CMAKE_TOOLCHAIN_FILE CMAKE_MAKE_PROGRAM CMAKE_RC_COMPILER CMAKE_MSVC_RUNTIME_LIBRARY)
         if(${v})
           list(APPEND _args -D${v}=${${v}})
         endif()
@@ -401,7 +401,7 @@ function(gcn_add_game)
   # front end, including the batch queue in gx/xf.cpp -- is free of both GL and SDL.
   set(CORE_SOURCES ${RUNTIME_SOURCES})
   list(REMOVE_ITEM CORE_SOURCES
-    ${RT}/main.cpp ${RT}/input_map.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
+    ${RT}/main.cpp ${RT}/settings.cpp ${RT}/input_map.cpp ${RT}/ffb.cpp ${RT}/audio.cpp ${RT}/audio_sdl.cpp ${RT}/png.cpp ${RT}/record.cpp
     ${RT}/gx/render_gl.cpp ${RT}/gx/gl_load.cpp ${RT}/gx/shadergen.cpp)
   list(APPEND CORE_SOURCES ${RT}/audio_stub.cpp)
   # The benchmark compiles the game's SOURCES too (gcn_add_game), and a game's eye hook
@@ -496,7 +496,12 @@ function(gcn_add_game)
   if(GCN_GUEST_CHECKS)
     list(APPEND GCN_GAME_DEFS GCN_GUEST_CHECKS)
   endif()
+  set(_dol_size 0)
+  if(HAVE_GAME_ISO)
+    file(SIZE ${GAME_DOL} _dol_size)
+  endif()
   set(GCN_ENTRY_DEFS
+    GCN_DOL_SIZE=${_dol_size}u
     GCN_DEFAULT_ISO="${GAME_ISO}"
     GCN_APP_LABEL="${G_LABEL}"
     GCN_GAME_FPS=${G_FPS})

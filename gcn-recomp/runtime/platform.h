@@ -60,6 +60,9 @@ long plat_utc_offset_seconds();
 bool plat_readable(const char* path);
 // Create `path` and any missing parents. Ignores already-exists.
 void plat_make_dirs(const std::string& path);
+// Sleeps for `ns`, late by well under a millisecond. The guest's pacing needs that: the
+// C++ library's sleep on Windows wakes on the system tick, up to 15.6 ms late.
+void plat_sleep_ns(int64_t ns);
 // Replace `to` with `from`, overwriting an existing file.
 bool plat_replace_file(const char* from, const char* to);
 // First entry in `dir` whose name ends with `suffix` (case-insensitive), or "".
@@ -68,4 +71,5 @@ std::string plat_find_file(const char* dir, const char* suffix);
 // A read-only file supporting concurrent positional reads.
 struct PlatFile;
 PlatFile* plat_open_read(const char* path);
+void plat_close(PlatFile* f);
 bool plat_read_at(PlatFile* f, uint64_t offset, void* dst, uint32_t len);

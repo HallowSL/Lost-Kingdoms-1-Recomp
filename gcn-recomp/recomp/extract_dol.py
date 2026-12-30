@@ -15,6 +15,13 @@ from dol import DiscImage  # noqa: E402
 def main():
     img_path, out_path, disc_id, expected_sha1 = sys.argv[1:5]
     expected_id = disc_id.encode()
+    if os.path.isdir(img_path):  # an extracted disc
+        dol = open(os.path.join(img_path, 'sys', 'main.dol'), 'rb').read()
+        sha1 = hashlib.sha1(dol).hexdigest()
+        if open(os.path.join(img_path, 'sys', 'boot.bin'), 'rb').read(6) != expected_id or sha1 != expected_sha1:
+            sys.exit(f'error: {img_path} is not the supported build ({disc_id}, main.dol SHA-1 {sha1}).')
+        open(out_path, 'wb').write(dol)
+        return
     img = DiscImage(img_path)
     hdr = img.read(0, 0x440)
     if hdr[:6] != expected_id:

@@ -19,16 +19,25 @@
 #define SDL_MAIN_HANDLED
 #endif
 #include <SDL.h>
+#include "settings.h"
+#include "host_ui.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
 uint32_t boot_load(const char* iso_path);
+#ifdef GCN_PICK_DISC
+// Of the app's own: its folder and log settled, a last word shown, and the player's disc found.
+void app_settle(int argc, char** argv);
+void app_alert(const char* text);
+std::string app_disc(const char* given, bool may_ask);
+#endif
 void debug_dump_threads();
 void debug_sampler_start();
 bool write_png(const char* path, const uint8_t* rgba, int w, int h);
@@ -109,7 +118,88 @@ static void eye_dump(uint32_t n) {
 #define GCN_STR_(x) #x
 #define GCN_STR(x) GCN_STR_(x)
 
+bool save_window_png(const char* path, int w, int h) {
+    std::vector<uint8_t> px((size_t)w * h * 4), up(px.size());
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    for (int y = 0; y < h; y++) memcpy(&up[(size_t)y * w * 4], &px[(size_t)(h - 1 - y) * w * 4], (size_t)w * 4);
+    for (size_t i = 3; i < up.size(); i += 4) up[i] = 255;
+    return write_png(path, up.data(), w, h);
+}
+
+#ifdef GCN_EDGEPROF
+extern "C" { extern EdgeSite __start_edgesites[], __stop_edgesites[]; }
+static void edge_dump() {
+    std::vector<EdgeSite*> v;
+    uint64_t t = 0;
+    for (EdgeSite* e = __start_edgesites; e < __stop_edgesites; e++) if (e->n) { v.push_back(e); t += e->n; }
+    std::sort(v.begin(), v.end(), [](EdgeSite* a, EdgeSite* b) { return a->n > b->n; });
+    for (size_t i = 0; i < v.size() && i < 40; i++) fprintf(stderr, "EDGE %5.1f%% %s:%llu\n", v[i]->n * 100.0 / t, v[i]->fn, (unsigned long long)v[i]->line);
+}
+#endif
+// saves/perf.txt: a line a second on how the frames went, so that a slow spell on another
+// machine can be told apart afterwards -- the game, the renderer, the GPU or the display.
+namespace perf {
+static FILE* f;
+static GLuint q[4];
+static bool pending[4];
+static int slot;
+static std::chrono::steady_clock::time_point t_start, t_begin, t_drawn, t_sec, t_last;
+static int frames, slow;
+static double draw_max, draw_sum, swap_sum, gap_max, gpu_max, gpu_sum;
+static int gpu_n;
+static double ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+static void begin() {
+    t_begin = std::chrono::steady_clock::now();
+    if (!f) {
+        f = fopen("saves/perf.txt", "w");
+        if (!f) return;
+        t_start = t_sec = t_last = t_begin;
+        fprintf(f, "%s | %s\ntime frames slow | longest gap | draw avg max | gpu avg max | swap avg | scale window (ms)\n",
+                (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
+        glGenQueries(4, q);
+    }
+    slot = (slot + 1) & 3;
+    if (pending[slot]) {
+        GLint done = 0;
+        glGetQueryObjectiv(q[slot], GL_QUERY_RESULT_AVAILABLE, &done);
+        if (done) {
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q[slot], GL_QUERY_RESULT, &ns);
+            gpu_sum += ns / 1e6; gpu_max = std::max(gpu_max, ns / 1e6); gpu_n++;
+        }
+    }
+    glBeginQuery(GL_TIME_ELAPSED, q[slot]);
+    pending[slot] = true;
+}
+static void drawn() {
+    if (!f) return;
+    glEndQuery(GL_TIME_ELAPSED);
+    t_drawn = std::chrono::steady_clock::now();
+    draw_sum += ms(t_begin, t_drawn); draw_max = std::max(draw_max, ms(t_begin, t_drawn));
+}
+static void shown(int scale, int w, int h) {
+    if (!f) return;
+    const auto now = std::chrono::steady_clock::now();
+    swap_sum += ms(t_drawn, now);
+    const double gap = ms(t_last, now);
+    t_last = now;
+    gap_max = std::max(gap_max, gap);
+    slow += gap > 25.0;
+    frames++;
+    if (ms(t_sec, now) < 1000.0) return;
+    fprintf(f, "%6.1f %3d %2d | %6.1f | %5.1f %6.1f | %5.1f %6.1f | %5.1f | %dx %dx%d\n", ms(t_start, now) / 1000.0, frames, slow, gap_max,
+            draw_sum / frames, draw_max, gpu_n ? gpu_sum / gpu_n : 0.0, gpu_max, swap_sum / frames, scale, w, h);
+    fflush(f);
+    t_sec = now;
+    frames = slow = gpu_n = 0;
+    draw_max = draw_sum = swap_sum = gap_max = gpu_max = gpu_sum = 0;
+}
+}  // namespace perf
+
 static void on_interrupt() {
+#ifdef GCN_EDGEPROF
+    edge_dump();
+#endif
     // GCN_RAM_DUMP=<path>: the guest RAM at the interrupt, for reading the game's state offline.
     if (const char* path = getenv("GCN_RAM_DUMP")) {
         FILE* f = fopen(path, "wb");
@@ -132,11 +222,13 @@ static void on_fault(const void* fault_addr, int code) {
         fprintf(stderr, "\nFAULT: guest memory access at (addr & 0x3FFFFFFF) = %08lX\n", (unsigned long)(a - (uintptr_t)g_mem));
     else
         fprintf(stderr, "\nFAULT: host address %p (code %d)\n", fault_addr, code);
-    plat_watchdog(2, 2);
+    plat_watchdog(g_fatal_alert ? 600 : 2, 2);
     input_log_end();
     input_map_shutdown();
     plat_backtrace_print();
     debug_dump_threads();
+    fflush(stderr);
+    if (g_fatal_alert) g_fatal_alert("The game stopped unexpectedly.");
     plat_exit_now(1);
 }
 
@@ -147,62 +239,11 @@ bool audio_open();
 // ---------------------------------------------------------------------------
 static SDL_GameController* g_ctrl;
 
-static uint8_t axis_to_u8(int v, bool invert) {
-    float f = v / 32767.0f;
-    if (invert) f = -f;
-    int r = 128 + (int)(f * 100.0f);
-    return (uint8_t)std::clamp(r, 0, 255);
-}
-
-// The keyboard, the first game controller and controls.txt, merged into `p`: buttons are
-// added, and a stick or trigger is taken over only while it is pushed, so that they can
-// share the pad with a headset's controllers (xr_desktop.cpp).
+// The bound keys, mouse and first game controller (settings.h), and controls.txt, merged
+// into `p`: buttons are added, and a stick or trigger is taken over only while it is pushed,
+// so that they can share the pad with a headset's controllers (xr_desktop.cpp).
 static void merge_desktop_pad(PadState& p) {
-    const uint8_t* k = SDL_GetKeyboardState(nullptr);
-    if (k[SDL_SCANCODE_RETURN]) p.buttons |= PAD_START;
-    if (k[SDL_SCANCODE_X]) p.buttons |= PAD_A;
-    if (k[SDL_SCANCODE_Z]) p.buttons |= PAD_B;
-    if (k[SDL_SCANCODE_C]) p.buttons |= PAD_X;
-    if (k[SDL_SCANCODE_S]) p.buttons |= PAD_Y;
-    if (k[SDL_SCANCODE_D]) p.buttons |= PAD_Z;
-    if (k[SDL_SCANCODE_Q]) { p.buttons |= PAD_L; p.trig_l = 255; }
-    if (k[SDL_SCANCODE_W]) { p.buttons |= PAD_R; p.trig_r = 255; }
-    if (k[SDL_SCANCODE_I]) p.buttons |= PAD_UP;
-    if (k[SDL_SCANCODE_K]) p.buttons |= PAD_DOWN;
-    if (k[SDL_SCANCODE_J]) p.buttons |= PAD_LEFT;
-    if (k[SDL_SCANCODE_L]) p.buttons |= PAD_RIGHT;
-    int sx = 0, sy = 0;
-    if (k[SDL_SCANCODE_LEFT]) sx -= 100;
-    if (k[SDL_SCANCODE_RIGHT]) sx += 100;
-    if (k[SDL_SCANCODE_UP]) sy += 100;
-    if (k[SDL_SCANCODE_DOWN]) sy -= 100;
-    if (sx || sy) {
-        p.stick_x = (uint8_t)(128 + sx);
-        p.stick_y = (uint8_t)(128 + sy);
-    }
-    if (g_ctrl) {
-        auto b = [&](SDL_GameControllerButton btn) { return SDL_GameControllerGetButton(g_ctrl, btn); };
-        if (b(SDL_CONTROLLER_BUTTON_A)) p.buttons |= PAD_A;
-        if (b(SDL_CONTROLLER_BUTTON_X)) p.buttons |= PAD_B;
-        if (b(SDL_CONTROLLER_BUTTON_B)) p.buttons |= PAD_X;
-        if (b(SDL_CONTROLLER_BUTTON_Y)) p.buttons |= PAD_Y;
-        if (b(SDL_CONTROLLER_BUTTON_START)) p.buttons |= PAD_START;
-        if (b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) p.buttons |= PAD_Z;
-        if (b(SDL_CONTROLLER_BUTTON_DPAD_UP)) p.buttons |= PAD_UP;
-        if (b(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) p.buttons |= PAD_DOWN;
-        if (b(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) p.buttons |= PAD_LEFT;
-        if (b(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) p.buttons |= PAD_RIGHT;
-        int lx = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_LEFTX);
-        int ly = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_LEFTY);
-        if (abs(lx) > 4000 || abs(ly) > 4000) { p.stick_x = axis_to_u8(lx, false); p.stick_y = axis_to_u8(ly, true); }
-        int rx = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_RIGHTX);
-        int ry = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_RIGHTY);
-        if (abs(rx) > 1000 || abs(ry) > 1000) { p.cstick_x = axis_to_u8(rx, false); p.cstick_y = axis_to_u8(ry, true); }
-        int lt = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-        int rt = SDL_GameControllerGetAxis(g_ctrl, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-        if (lt > 1000) { p.trig_l = std::max(p.trig_l, (uint8_t)(lt * 255 / 32767)); if (lt > 30000) p.buttons |= PAD_L; }
-        if (rt > 1000) { p.trig_r = std::max(p.trig_r, (uint8_t)(rt * 255 / 32767)); if (rt > 30000) p.buttons |= PAD_R; }
-    }
+    settings::apply_pad(p, g_ctrl);
     input_map_apply(p);
     // The pad's rumble motor on the gamepad, renewed while it runs.
     static bool rumbling = false;
@@ -216,6 +257,8 @@ static void update_pad() {
     p.connected = true;
     merge_desktop_pad(p);
     input_script_apply(p);
+    settings::options_row(p);
+    if (settings::menu_open()) { p = PadState{}; p.connected = true; }
     pad_set_state(0, p);
 }
 
@@ -225,28 +268,65 @@ static bool pump_events() {
     bool running = true;
     while (SDL_PollEvent(&e)) {
         input_map_event(e);
+        if (settings::event(e)) continue;
         if (e.type == SDL_QUIT) running = false;
         // A device controls.txt binds is the file's alone.
         else if (e.type == SDL_CONTROLLERDEVICEADDED && !g_ctrl && !input_map_binds_index(e.cdevice.which))
             g_ctrl = SDL_GameControllerOpen(e.cdevice.which);
-        else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
+        else if (e.type == SDL_CONTROLLERDEVICEREMOVED && g_ctrl && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_ctrl)) == e.cdevice.which) {
+            SDL_GameControllerClose(g_ctrl);
+            g_ctrl = nullptr;
+        }
     }
-    return running;
+    return running && !settings::quit_requested();
+}
+
+// An extracted disc of this build's game in, beside or above the working directory: the
+// right disc ID, and a main.dol of the size this was recompiled from (another revision of
+// the same game carries the same ID).
+static std::string find_extracted_disc() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto matches = [](const fs::path& d) {
+        std::error_code e;
+        char id[6] = {};
+        FILE* f = fopen((d / "sys" / "boot.bin").string().c_str(), "rb");
+        if (!f) return false;
+        const bool got = fread(id, 1, 6, f) == 6;
+        fclose(f);
+        return got && !memcmp(id, GCN_DISC_ID, 6) && fs::file_size(d / "sys" / "main.dol", e) == GCN_DOL_SIZE && !e;
+    };
+    fs::path dir = fs::current_path(ec);
+    for (int up = 0; up < 3 && !dir.empty(); up++, dir = dir.parent_path()) {
+        if (matches(dir)) return dir.string();
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end; it.increment(ec))
+            if (matches(it->path())) return it->path().string();
+    }
+    return {};
 }
 
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     // The game resetting the console starts it again in a fresh process, as a power cycle
     // would -- except in a replay, which would only replay itself from the start again.
+#ifdef GCN_PICK_DISC
+    app_settle(argc, argv);
+#endif
     static char** s_argv = argv;
     set_reset_handler([](uint32_t, uint32_t) {
         if (input_replay_active()) return;
         plat_relaunch(s_argv);
     });
     // Default: the image the build was configured with, else the first image in ./rom
+#ifdef GCN_PICK_DISC
+    std::string iso_default;
+#else
     std::string iso_default = GCN_DEFAULT_ISO;
     if (!plat_readable(iso_default.c_str())) iso_default = plat_find_file("rom", ".iso");
     if (iso_default.empty()) iso_default = plat_find_file("rom", ".ciso");
+    if (iso_default.empty()) iso_default = find_extracted_disc();
+#endif
     const char* iso = iso_default.c_str();
     bool headless = false, hidden = false, input_log = true, first_person = false, fast = false, vr = false;
     std::string input_log_dir, replay_dir;
@@ -257,7 +337,7 @@ int main(int argc, char** argv) {
     bool test_ffb = false;
     // --telemetry[=host:port]: the game's motion to a motion platform (telemetry.h).
     const char* telemetry_to = getenv("GCN_TELEMETRY");
-    int scale = 2;
+    int scale = 0;   // 0: the settings'
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--log-all")) for (auto& e : g_log_enabled) e = true;
         else if (!strncmp(argv[i], "--log=", 6)) {
@@ -301,6 +381,13 @@ int main(int argc, char** argv) {
     }
 #endif
 
+#ifdef GCN_PICK_DISC
+    input_log = input_log && !input_log_dir.empty();   // a recording only when asked for one
+    iso_default = app_disc(iso, !headless);
+    if (iso_default.empty()) return 1;
+    iso = iso_default.c_str();
+    if (!headless) g_fatal_alert = app_alert;
+#endif
     if (!plat_readable(iso)) {
         fprintf(stderr, "No game image found. Put your " GCN_GAME_TITLE " .iso or .ciso in rom/ or pass its path.\n");
         return 1;
@@ -356,8 +443,11 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG |
                                                   (gl_debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0));
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    settings::load("saves/settings.ini");
+    int win_w = 1280, win_h = 960;
+    settings::window_size(&win_w, &win_h);
     SDL_Window* win = SDL_CreateWindow(GCN_APP_LABEL, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       1280, 960, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                                       win_w, win_h, (hidden ? 0 : settings::window_flags()) | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                                        (hidden ? SDL_WINDOW_HIDDEN : 0));
     if (!win) fatal("SDL_CreateWindow: %s", SDL_GetError());
     // Ask for the newest core profile first: the renderer needs only GCN_GL_MAJOR.MINOR, but an
@@ -406,7 +496,14 @@ int main(int argc, char** argv) {
         plat_exit_now(rc);
     }
 #endif
-    gx::render_init(scale);
+    gx::render_init(scale ? scale : settings::initial_scale(2));
+    settings::attach(win);
+    gx::render_set_late_turn([] {
+        gx::LateTurn t{0, 0, host_ui::g_pitch_lo, host_ui::g_pitch_hi};
+        host_ui::mouse_total(&t.yaw, &t.pitch);
+        if (host_ui::free_on()) { t.pitch_lo = -host_ui::kFreePitch; t.pitch_hi = host_ui::kFreePitch; }
+        return t;
+    });
     if (g_eye_mode) eye_init();
     if (first_person) gx::render_set_first_person(true);
     if (gx::g_dump_dir) plat_make_dirs(gx::g_dump_dir);
@@ -426,8 +523,34 @@ int main(int argc, char** argv) {
         int dw, dh;
         SDL_GL_GetDrawableSize(win, &dw, &dh);
         gx::render_set_window_size(dw, dh);
+        if (!g_eye_mode) settings::frame_target(win);
         auto b = gx::take_batch(4);
-        if (!b) continue;
+        if (!b) {
+            // Nothing drawn: a movie may be decoding straight into the framebuffer.
+            static RamFrame ram;
+            if (!vi_take_ram_frame(ram)) {
+                if (settings::wants_redraw()) { settings::finish_frame(win); SDL_GL_SwapWindow(win); }
+                continue;
+            }
+            gx::render_present_ram(ram);
+            settings::finish_frame(win);
+            SDL_GL_SwapWindow(win);
+            frames++;
+            continue;
+        }
+        // The second showing of a picture is due half a game's frame after the first, whenever
+        // the game sent it; the hand is read again at the last moment either way.
+        static uint64_t first_at;
+        if (gx::render_smooth_second(*b)) {
+            while (running && !settings::menu_open() && host_ns() < first_at + 16683000ull) {
+                plat_sleep_ns(std::min<uint64_t>(1000000, first_at + 16683000ull - host_ns() + 1));
+                running = pump_events();
+                update_pad();
+            }
+        } else {
+            running = pump_events();
+            first_at = host_ns();
+        }
         // GCN_STEREOLOG=1: what the game's stereo hook (vr_game.h) would have a headset
         // show, whenever the answer changes, numbered as the frame dumps are.
         static const bool stereolog = getenv("GCN_STEREOLOG") != nullptr;
@@ -439,6 +562,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[stereo] frame %u: %s\n", gx::present_count(), want ? "stereo" : "theater");
             }
         }
+        perf::begin();
         bool presented;
         if (g_eye_mode) {
             float P[16], V[16], H[16];
@@ -466,17 +590,20 @@ int main(int argc, char** argv) {
             }();
             presented = gx::render_execute_stereo_pair(*b, 0, 0, theater_stereo_m * u, 3.2f * u);
         } else {
-            presented = gx::render_execute(*b);
+            presented = gx::render_execute_smooth(b);
         }
         if (presented) {
             // macOS (GL on Metal) only presents correctly with the window framebuffer bound.
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            if (!g_eye_mode) settings::finish_frame(win);
+            perf::drawn();
             if (record::active()) {
                 int rw, rh;
                 SDL_GL_GetDrawableSize(win, &rw, &rh);
                 record::frame(0, rw, rh);
             }
             SDL_GL_SwapWindow(win);
+            perf::shown(gx::render_internal_scale(), dw, dh);
             frames++;
             auto now = std::chrono::steady_clock::now();
             double secs = std::chrono::duration<double>(now - t0).count();
@@ -487,7 +614,7 @@ int main(int argc, char** argv) {
                 frames = 0;
                 t0 = now;
             }
-        }
+        } else perf::drawn();
     }
     record::finish();
     input_log_end();

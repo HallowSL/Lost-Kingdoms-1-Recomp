@@ -127,6 +127,7 @@ void audio_ring_stats(int* underruns, int* min_fill_ms) {
 // Called from the backend's device callback, so it runs on an audio thread with a
 // deadline: it takes two short locks and does no allocation beyond the DTK decode's
 // amortised growth.
+static constexpr size_t kFade = 960;   // 20 ms
 void audio_render(int16_t* out, int frames) {
     // DMA part: resample 32k -> 48k
     {
@@ -134,8 +135,12 @@ void audio_render(int16_t* out, int frames) {
         size_t cap = g_ring.size() / 2;
         // Far too much buffered means this side stalled. Cut back to the cushion once,
         // rather than shaving the excess off a little at every callback.
+        // The same when it is made faster than it is heard (clock_set_scale): pieces are left
+        // out, at the pitch it has, each cut blended over.
+        static size_t old_r, fade;
         if (g_ring_count > ring_limit()) {
             size_t drop = g_ring_count - ring_cushion();
+            old_r = g_ring_r; fade = clock_scale() > 1.0 ? kFade : 0;
             g_ring_r = (g_ring_r + drop) % cap;
             g_ring_count -= drop;
         }
@@ -165,6 +170,13 @@ void audio_render(int16_t* out, int frames) {
                 double f = g_dma_pos;
                 l = (int32_t)(g_ring[2 * a] * (1 - f) + g_ring[2 * b] * f);
                 r = (int32_t)(g_ring[2 * a + 1] * (1 - f) + g_ring[2 * b + 1] * f);
+                if (fade) {
+                    const int32_t k = (int32_t)(fade * 256 / kFade);
+                    l += (g_ring[2 * old_r] - l) * k / 256;
+                    r += (g_ring[2 * old_r + 1] - r) * k / 256;
+                    fade--;
+                    old_r = (old_r + (g_dma_pos + step >= 1.0)) % cap;
+                }
                 g_dma_pos += step;
                 while (g_dma_pos >= 1.0 && g_ring_count > 1) {
                     g_dma_pos -= 1.0;

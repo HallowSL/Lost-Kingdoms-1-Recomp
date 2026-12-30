@@ -1,5 +1,6 @@
 // Internal runtime interfaces (C++).
 #pragma once
+#include <vector>
 #include "recomp.h"
 #include <cstdint>
 #include <ctime>
@@ -14,6 +15,8 @@ extern bool g_log_enabled[LOG_COUNT];
 bool log_enable_list(const char* list);  // "exi,dsp" or "all"
 void log_msg(LogCat cat, const char* fmt, ...) GCN_PRINTF_FMT(2, 3);
 [[noreturn]] void fatal(const char* fmt, ...) GCN_PRINTF_FMT(1, 2);
+// Told the last words before the process ends, for an app with no console to show them. May be null.
+extern void (*g_fatal_alert)(const char* text);
 #define LOG(cat, ...) do { if (g_log_enabled[cat]) log_msg(cat, __VA_ARGS__); } while (0)
 
 // ---- memory ----
@@ -178,4 +181,8 @@ void gp_write8(uint8_t v); void gp_write16(uint16_t v); void gp_write32(uint32_t
 uint32_t efb_peek(uint32_t addr); void efb_poke(uint32_t addr, uint32_t v);
 
 // iso reading
+// A picture the CPU drew: a movie player decodes its frames into the external framebuffer
+// itself, with no display copy for the renderer to present (hw/vi.cpp). 16-bit YUYV.
+struct RamFrame { uint32_t w = 0, h = 0; std::vector<uint8_t> yuyv; };
+bool vi_take_ram_frame(RamFrame& out);
 bool iso_read(uint64_t offset, void* dst, uint32_t len);

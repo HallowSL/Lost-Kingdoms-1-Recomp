@@ -8,6 +8,9 @@ static bool g_busy;
 
 #include "dtk.h"
 #include <algorithm>
+#include <filesystem>
+#include <mutex>
+#include <string>
 #include <vector>
 
 // The image is a plain .iso, or a CISO: a 0x8000-byte header -- "CISO", a little-endian
@@ -17,7 +20,74 @@ static bool g_busy;
 static uint32_t g_ciso_block;             // 0 for a plain .iso
 static std::vector<int32_t> g_ciso_map;   // disc block -> stored block, -1 if absent
 
+// An extracted disc: a folder with sys/ (boot.bin, bi2.bin, apploader.img, fst.bin,
+// main.dol) and files/. Each file is served at the offset the disc's own tables give it.
+struct DirFile { uint64_t off; uint32_t len; std::string path; PlatFile* f; bool tried; };
+static std::vector<DirFile> g_dir;
+static std::mutex g_dir_mutex;
+
+static bool dir_read(uint64_t offset, uint8_t* p, uint32_t len) {
+    memset(p, 0, len);  // padding between files reads as zero
+    auto it = std::upper_bound(g_dir.begin(), g_dir.end(), offset,
+                               [](uint64_t o, const DirFile& f) { return o < f.off; });
+    if (it != g_dir.begin()) --it;
+    bool ok = true;
+    for (; it != g_dir.end() && it->off < offset + len; ++it) {
+        const uint64_t a = std::max(offset, it->off), b = std::min<uint64_t>(offset + len, it->off + it->len);
+        if (a >= b) continue;
+        PlatFile* f;
+        {
+            std::lock_guard<std::mutex> lk(g_dir_mutex);
+            if (!it->tried) {
+                it->tried = true;
+                it->f = plat_open_read(it->path.c_str());
+                if (!it->f) fprintf(stderr, "[disc] missing file: %s\n", it->path.c_str());
+                else if (getenv("GCN_DISC_LOG")) fprintf(stderr, "[disc] open %s\n", it->path.c_str());
+            }
+            f = it->f;
+        }
+        if (!f || !plat_read_at(f, a - it->off, p + (a - offset), (uint32_t)(b - a))) ok = false;
+    }
+    return ok;
+}
+
+static void dir_init(const std::string& root) {
+    auto be = [](const uint8_t* q) { return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; };
+    auto slurp = [&](const char* rel) {
+        std::vector<uint8_t> v;
+        if (FILE* f = fopen((root + rel).c_str(), "rb")) {
+            fseek(f, 0, SEEK_END); v.resize((size_t)ftell(f)); fseek(f, 0, SEEK_SET);
+            if (fread(v.data(), 1, v.size(), f) != v.size()) v.clear();
+            fclose(f);
+        }
+        return v;
+    };
+    std::vector<uint8_t> boot = slurp("/sys/boot.bin"), fst = slurp("/sys/fst.bin");
+    if (boot.size() < 0x440 || fst.size() < 12) fatal("%s is not an extracted disc (sys/boot.bin, sys/fst.bin)", root.c_str());
+    auto add = [&](uint64_t off, uint32_t len, const std::string& rel) { if (len) g_dir.push_back({off, len, root + rel, nullptr, false}); };
+    add(0, 0x440, "/sys/boot.bin");
+    add(0x440, 0x2000, "/sys/bi2.bin");
+    add(be(&boot[0x424]), (uint32_t)fst.size(), "/sys/fst.bin");
+    add(be(&boot[0x420]), (uint32_t)slurp("/sys/main.dol").size(), "/sys/main.dol");
+    const uint32_t n = be(&fst[8]);
+    if ((uint64_t)n * 12 > fst.size()) fatal("bad file table in %s", root.c_str());
+    std::vector<std::pair<uint32_t, std::string>> stack{{n, "/files/"}};
+    for (uint32_t i = 1; i < n; i++) {
+        while (stack.size() > 1 && i >= stack.back().first) stack.pop_back();
+        const uint8_t* e = &fst[i * 12];
+        const size_t no = (size_t)n * 12 + (be(e) & 0xFFFFFF);
+        std::string name;
+        for (size_t k = no; k < fst.size() && fst[k]; k++) name.push_back((char)fst[k]);
+        if (name.find_first_of("/\\:") != std::string::npos || name == "..") fatal("bad name in the file table of %s", root.c_str());
+        if (e[0]) stack.push_back({be(e + 8), stack.back().second + name + "/"});
+        else add(be(e + 4), be(e + 8), stack.back().second + name);
+    }
+    std::sort(g_dir.begin(), g_dir.end(), [](const DirFile& a, const DirFile& b) { return a.off < b.off; });
+    LOG(LOG_DVD, "extracted disc %s: %zu files", root.c_str(), g_dir.size());
+}
+
 bool iso_read(uint64_t offset, void* dst, uint32_t len) {
+    if (!g_dir.empty()) return dir_read(offset, (uint8_t*)dst, len);
     if (!g_ciso_block) return plat_read_at(g_iso, offset, dst, len);
     uint8_t* p = (uint8_t*)dst;
     while (len) {
@@ -35,6 +105,8 @@ bool iso_read(uint64_t offset, void* dst, uint32_t len) {
 }
 
 void di_init(const char* iso_path) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(iso_path, ec)) { dir_init(iso_path); return; }
     g_iso = plat_open_read(iso_path);
     if (!g_iso) fatal("cannot open disc image %s", iso_path);
     uint8_t hdr[0x8000];

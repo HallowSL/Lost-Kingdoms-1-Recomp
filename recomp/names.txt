@@ -1,0 +1,3 @@
+800C057C OSSaveContext
+800C0570 OSGetCurrentContext
+800C0BB0 OSPanic

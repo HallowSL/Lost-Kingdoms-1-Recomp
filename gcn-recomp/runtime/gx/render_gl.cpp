@@ -1004,7 +1004,16 @@ static const char* kBlitFS = GCN_GLSL_VERSION R"(
 in vec2 v_uv;
 uniform sampler2D u_src;
 out vec4 o;
-void main() { o = vec4(texture(u_src, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 1.0); }
+uniform vec4 u_step;   // one output pixel in source coordinates; the same in source texels
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    ivec2 n = clamp(ivec2(ceil(u_step.zw * 0.5 - 0.01)), ivec2(1), ivec2(4));
+    vec3 c = vec3(0.0);
+    for (int y = 0; y < n.y; y++)
+        for (int x = 0; x < n.x; x++)
+            c += texture(u_src, uv + ((vec2(x, y) + 0.5) / vec2(n) - 0.5) * u_step.xy).rgb;
+    o = vec4(c / float(n.x * n.y), 1.0);
+}
 )";
 
 void render_init(int internal_scale) {
@@ -1192,6 +1201,7 @@ void render_set_window_size(int w, int h) { g_win_w = w; g_win_h = h; }
 static void gl_state_invalidate();
 static void uniforms_invalidate();
 static void xfbs_drop();
+int render_internal_scale() { return g_scale; }
 void render_set_internal_scale(int scale) {
     if (scale < 1) scale = 1;
     if (scale > kMaxInternalScale) scale = kMaxInternalScale;
@@ -2746,6 +2756,8 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
 static void blit_to_output(const EfbCopyCmd& c, GLuint src_tex) {
     blit_rect_to_output(src_tex, EFB_W, EFB_H, c.src_x, c.src_y, c.src_w, c.src_h);
 }
+static bool g_wide, g_frame_wide;
+void render_set_wide(bool on) { g_wide = on; }
 static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh) {
     glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
     glDisable(GL_SCISSOR_TEST);
@@ -2758,16 +2770,23 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glViewport(0, 0, g_win_w, g_win_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    // Letterbox to 4:3
+    // Letterbox to 4:3, or 16:9 for a frame drawn that way
     int w = g_win_w, h = g_win_h;
-    int vw = w, vh = w * 3 / 4;
-    if (vh > h) { vh = h; vw = h * 4 / 3; }
+    const int an = g_frame_wide ? 16 : 4, ad = g_frame_wide ? 9 : 3;
+    int vw = w, vh = w * ad / an;
+    if (vh > h) { vh = h; vw = h * an / ad; }
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     glUseProgram(g_blit_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
     glBindSampler(0, 0);
     glUniform1i(g_blit_u_src, 0);
+    // Source texels per output pixel: the shader averages over them when shrinking.
+    GLint tw = 0, th = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+    glUniform4f(glGetUniformLocation(g_blit_prog, "u_step"), (float)rw / tex_w / vw, (float)rh / tex_h / vh,
+                (float)tw * rw / tex_w / vw, (float)th * rh / tex_h / vh);
     float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
     glUniform4fv(g_blit_u_rect, 1, rect);
     glBindVertexArray(g_copy_vao);
@@ -2891,6 +2910,47 @@ static void present(const EfbCopyCmd& c) {
     }
     if (g_dump_dir && g_dump_every && in_range && g_present_count % g_dump_every == 0) dump_efb(c);
     blit_to_output(c, g_efb_color);
+}
+
+void render_present_ram(const RamFrame& f) {
+    if (!f.w || !f.h) return;
+    g_frame_wide = false;
+    // BT.601, studio range, a pair of pixels sharing its chroma; rows bottom up, as the
+    // EFB's texture has them.
+    static std::vector<uint8_t> px;
+    px.resize((size_t)f.w * f.h * 4);
+    auto c8 = [](int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); };
+    for (uint32_t y = 0; y < f.h; y++) {
+        const uint8_t* s = &f.yuyv[(size_t)y * f.w * 2];
+        uint8_t* d = &px[(size_t)(f.h - 1 - y) * f.w * 4];
+        for (uint32_t x = 0; x + 1 < f.w; x += 2, s += 4) {
+            const int u = s[1] - 128, v = s[3] - 128;
+            const int r = 409 * v + 128, g = -100 * u - 208 * v + 128, b = 516 * u + 128;
+            for (int i = 0; i < 2; i++, d += 4) {
+                const int l = 298 * (s[2 * i] - 16);
+                d[0] = c8((l + r) >> 8); d[1] = c8((l + g) >> 8); d[2] = c8((l + b) >> 8); d[3] = 255;
+            }
+        }
+    }
+    static GLuint tex;
+    if (!tex) glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)f.w, (GLsizei)f.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g_present_count++;
+    if (g_dump_dir && g_dump_every && g_present_count % g_dump_every == 0) {
+        std::vector<uint8_t> up(px.size());
+        for (uint32_t y = 0; y < f.h; y++) memcpy(&up[(size_t)y * f.w * 4], &px[(size_t)(f.h - 1 - y) * f.w * 4], (size_t)f.w * 4);
+        char path[512];
+        snprintf(path, sizeof(path), "%s/frame_%05u.png", g_dump_dir, g_present_count);
+        write_png(path, up.data(), (int)f.w, (int)f.h);
+    }
+    blit_rect_to_output(tex, f.w, f.h, 0, 0, f.w, f.h);
 }
 
 void render_set_output_fbo(unsigned fbo) { g_output_fbo = (GLuint)fbo; }
@@ -4183,7 +4243,117 @@ static void upload_textures(const Batch& b) {
 // happens, which is how the stereo path obtains the textures its eye passes sample.
 // `again` draws a batch this function has just drawn: the textures and vertices are
 // already up, and it is the same frame to the texture cache.
+// Widescreen: how each draw of a frame is placed. See render_set_wide.
+enum WideKind : uint8_t { WideNone, WideScene, WideWindow };
+static bool wide_full_viewport(const PixelState& st) {
+    int xoff, yoff;
+    scissor_offset(st.bp, xoff, yoff);
+    return fabsf(st.viewport[0]) >= 315.0f && fabsf(st.viewport[3] - xoff - 320.0f) < 6.0f;
+}
+static bool wide_classify(const Batch& b, std::vector<uint8_t>& kinds) {
+    static std::vector<uint8_t> skip;
+    mark_offscreen_passes(b, skip);
+    kinds.assign(b.cmds.size(), WideNone);
+    uint32_t scene = 0;
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        if (c.type != CmdType::Draw || skip[i]) continue;
+        const PixelState& st = b.states[c.state];
+        if (!wide_full_viewport(st)) { kinds[i] = WideWindow; continue; }
+        if ((int)st.proj[6] == 0) { kinds[i] = WideScene; scene += c.count; continue; }
+        float lo = 1e30f, hi = -1e30f;
+        for (uint32_t v = 0; v < c.count; v++) {
+            const float x = st.proj[0] * b.verts[b.indices[c.first + v]].pos[0] + st.proj[1];
+            lo = std::min(lo, x); hi = std::max(hi, x);
+        }
+        if (lo > -0.97f || hi < 0.97f) kinds[i] = WideScene;
+    }
+    return scene >= 60;
+}
+static PixelState wide_state(const PixelState& st, uint8_t kind) {
+    PixelState o = st;
+    int xoff, yoff;
+    scissor_offset(st.bp, xoff, yoff);
+    if (kind == WideScene) {
+        o.proj[0] *= 0.75f;
+        o.proj[1] *= 0.75f;
+        // GCN_ZOOMOUT=0.5: the 3D scene seen past the edges of the picture, to find what the
+        // game has left out of it.
+        static const float zoom = getenv("GCN_ZOOMOUT") ? (float)atof(getenv("GCN_ZOOMOUT")) : 1.0f;
+        if ((int)st.proj[6] == 0) { o.proj[0] *= zoom; o.proj[2] *= zoom; }
+    } else {
+        o.viewport[0] *= 0.75f;
+        o.viewport[3] = (float)xoff + 320.0f + (st.viewport[3] - xoff - 320.0f) * 0.75f;
+    }
+    // A scissor narrower than the picture clips a 2D element: it moves with it.
+    const int x0 = (int)(st.bp[0x20] >> 12 & 0x7FF) - xoff, x1 = (int)(st.bp[0x21] >> 12 & 0x7FF) - xoff + 1;
+    if (x0 > 0 || x1 < 640) {
+        const int n0 = (int)floorf(320.0f + (x0 - 320) * 0.75f) + xoff, n1 = (int)ceilf(320.0f + (x1 - 320) * 0.75f) - 1 + xoff;
+        o.bp[0x20] = (st.bp[0x20] & ~(0x7FFu << 12)) | ((uint32_t)(n0 & 0x7FF) << 12);
+        o.bp[0x21] = (st.bp[0x21] & ~(0x7FFu << 12)) | ((uint32_t)(n1 & 0x7FF) << 12);
+    }
+    return o;
+}
+
+// A surface that shows a picture of the whole view by its place on the screen -- water with
+// the world upside down in it: the game draws that picture first with the scene's own
+// camera, copies it, and makes the surface's coordinate the vertex's place in the picture.
+// It works that out for its own projection and from where it put the vertex. Here the
+// picture may be wide, and the vertex moved since (blend_batches, late_turn): the coordinate
+// is made again from the vertex as it is drawn. Every picture taken of the whole view is
+// remembered, wide or not, since a game may show last frame's.
+static void screen_coordinates(Batch& b, const std::vector<uint8_t>& kinds) {
+    static std::unordered_map<uint32_t, bool> pictures;   // texture id -> wide
+    if (pictures.size() > 1024) pictures.clear();
+    bool wide = false;
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        if (c.type == CmdType::EfbCopy) {
+            if (!c.copy.to_xfb && c.copy.src_x == 0 && c.copy.src_y == 0 && c.copy.src_w >= 632 && c.copy.src_h >= 440) pictures[c.copy.tex_id] = wide;
+            if (c.copy.clear) wide = false;
+            continue;
+        }
+        if (c.type != CmdType::Draw || !c.vcount) continue;
+        if (g_frame_wide && kinds[i] == WideScene) wide = true;
+        const PixelState& st = b.states[c.state];
+        if ((int)st.proj[6] != 0 || !wide_full_viewport(st)) continue;
+        const uint32_t nstages = ((st.bp[0] >> 10) & 15) + 1, ntex = draw_ntex(st);
+        uint32_t done = 0;
+        for (uint32_t g = 0; g < nstages; g++) {
+            const uint32_t order = st.bp[0x28 + g / 2] >> (g & 1 ? 12 : 0), map = order & 7, coord = order >> 3 & 7;
+            if (!(order & 0x40) || coord >= ntex || (done >> coord & 1) || !st.tex_id[map] || !st.tex_is_efb[map]) continue;
+            const auto it = pictures.find(st.tex_id[map]);
+            if (it == pictures.end()) continue;
+            const float px = 0.5f * st.proj[0], py = -0.5f * st.proj[2];
+            const GpuVertex* v = &b.verts[c.vfirst];
+            bool same = true;
+            for (uint32_t n = 0; n < c.vcount && same; n++) {
+                const float *q = v[n].pos, *t = v[n].tex[coord], e = 0.002f * (fabsf(q[0]) + fabsf(q[1]) + fabsf(q[2])) + 0.5f;
+                same = fabsf(t[2] + q[2]) < e && fabsf(t[0] + 0.5f * q[2] - px * q[0]) < e && fabsf(t[1] + 0.5f * q[2] - py * q[1]) < e;
+            }
+            if (!same) continue;
+            done |= 1u << coord;
+            const float k = it->second ? 0.75f * px : px;
+            const uint32_t stride = packed_stride(ntex);
+            uint8_t* p = b.packed.data() + (size_t)((int64_t)c.vfirst + c.base_vertex) * stride;
+            for (uint32_t n = 0; n < c.vcount; n++, p += stride) {
+                float q[3];
+                memcpy(q, p, sizeof q);
+                const float t[3] = {k * q[0] - 0.5f * q[2], py * q[1] - 0.5f * q[2], -q[2]};
+                memcpy(p + kPackedHead + 12 * coord, t, sizeof t);
+            }
+        }
+    }
+}
+
 static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>* leave_out, bool again) {
+    static std::vector<uint8_t> wide_kinds;
+    // A batch that draws nothing shows the last picture again, as it was.
+    bool draws = false;
+    for (const Cmd& c : b.cmds) if (c.type == CmdType::Draw) { draws = true; break; }
+    if (draws || !g_wide) g_frame_wide = g_wide && wide_classify(b, wide_kinds);
+    else wide_kinds.assign(b.cmds.size(), WideNone);
+    uint8_t cur_kind = WideNone;
     const auto t_start = std::chrono::steady_clock::now();
     double ms_tex = 0.0, ms_vbo = 0.0, ms_copy = 0.0;
     if (!again) {
@@ -4209,6 +4379,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         g_ebo = g_ebos[g_vertex_set];
         glBindVertexArray(g_vao);
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        if (draws) screen_coordinates(b, wide_kinds);
         glBufferData(GL_ARRAY_BUFFER, b.packed.size(), b.packed.data(), GL_STREAM_DRAW);
         upload_indices(b);
         ms_vbo = frametime_on() ? ms_since(t_start) - ms_tex : 0.0;
@@ -4431,9 +4602,10 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     for (uint32_t v = 0; v < c.count && v < 24; v++) {
                         const uint32_t ix = b.indices[c.first + v];
                         const GpuVertex& gv = b.verts[ix];
-                        fprintf(stderr, "\n        i%u=%u pos=%.1f,%.1f,%.1f col0=%02X%02X%02X%02X col1=%02X%02X%02X%02X uv0=%.3f,%.3f,%.3f", v, ix,
+                        fprintf(stderr, "\n        i%u=%u pos=%.1f,%.1f,%.1f col0=%02X%02X%02X%02X col1=%02X%02X%02X%02X uv0=%.3f,%.3f,%.3f uv1=%.3f,%.3f,%.3f", v, ix,
                                 gv.pos[0], gv.pos[1], gv.pos[2], gv.col[0][0], gv.col[0][1], gv.col[0][2], gv.col[0][3],
-                                gv.col[1][0], gv.col[1][1], gv.col[1][2], gv.col[1][3], gv.tex[0][0], gv.tex[0][1], gv.tex[0][2]);
+                                gv.col[1][0], gv.col[1][1], gv.col[1][2], gv.col[1][3], gv.tex[0][0], gv.tex[0][1], gv.tex[0][2],
+                                gv.tex[1][0], gv.tex[1][1], gv.tex[1][2]);
                     }
                     fprintf(stderr, "\n");
                 }
@@ -4473,8 +4645,11 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             // culled or not: a game draws one it culls to set the plane.
             const bool zfreeze = (b.states[c.state].bp[0x00] >> 19) & 1;
             if (!zfreeze) zfreeze_plane(b, c, g_zplane);
+            const uint8_t kind = g_frame_wide ? wide_kinds[ci] : (uint8_t)WideNone;
+            if (kind != cur_kind) { cur_kind = kind; cur_state = UINT32_MAX; }
             if (c.state != cur_state || c.prim != cur_prim) {
-                apply_state(b.states[c.state], c.prim);
+                if (kind == WideNone) apply_state(b.states[c.state], c.prim);
+                else apply_state(wide_state(b.states[c.state], kind), c.prim);
                 cur_state = c.state;
                 cur_prim = c.prim;
                 n_apply++;
@@ -4556,8 +4731,31 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
 
 // The flat view shows everything the eyes leave out, but what the game's filter says to
 // leave out everywhere (EyeHideEverywhere).
+static bool g_no_2d, g_no_fog;
+void render_set_scene_only(bool no_2d, bool no_fog) { g_no_2d = no_2d; g_no_fog = no_fog; }
 static void panel_hide(const Batch& b) {
     g_hide.clear();
+    if (g_no_2d) {
+        static std::vector<uint8_t> offscreen;
+        mark_offscreen_passes(b, offscreen);
+        uint32_t scene = 0;
+        g_hide.assign(b.cmds.size(), 0);
+        for (size_t i = 0; i < b.cmds.size(); i++) {
+            const Cmd& c = b.cmds[i];
+            if (c.type != CmdType::Draw || offscreen[i]) continue;
+            const PixelState& st = b.states[c.state];
+            if ((int)st.proj[6] != 0 || !wide_full_viewport(st)) g_hide[i] = 1;
+            else scene += c.count;
+        }
+        // A picture of the whole view made before the scene, for water to show (see
+        // screen_coordinates), is finished with 2D draws that are no part of a HUD.
+        for (size_t i = b.cmds.size(); i-- > 0; )
+            if (b.cmds[i].type == CmdType::EfbCopy && b.cmds[i].copy.clear && !b.cmds[i].copy.to_xfb) {
+                std::fill(g_hide.begin(), g_hide.begin() + i, 0);
+                break;
+            }
+        if (scene < 60) g_hide.clear();
+    }
     if (!g_eye_filter) return;
     std::vector<int8_t> answer;
     std::vector<float> box;
@@ -4568,6 +4766,210 @@ static void panel_hide(const Batch& b) {
         if (g_hide.empty()) g_hide.assign(b.cmds.size(), 0);
         g_hide[i] = 1;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Smooth motion (render_set_smooth). A game that draws every other field shows each picture
+// twice: a batch with the scene, then one that only shows it again. The first showing can be
+// a picture halfway between the last scene and this one, and the second the scene itself.
+// The vertices arrive in view space, so halfway is the mean of a draw's vertices and those of
+// the same draw in the scene before; a draw with no partner there is drawn where it is.
+// ---------------------------------------------------------------------------
+static bool g_smooth;
+void render_set_smooth(bool on) { g_smooth = on; }
+
+namespace {
+struct DrawKey {
+    uint64_t v;
+    uint32_t cmd;
+};
+uint64_t draw_key(const Batch& b, const Cmd& c) {
+    const PixelState& st = b.states[c.state];
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 31; };
+    mix(c.prim); mix(c.count); mix(c.vcount); mix(st.num_texgens); mix((uint32_t)st.proj[6]);
+    for (int i = 0; i < 8; i++) mix(st.tex_id[i]);
+    return h;
+}
+}  // namespace
+
+// Moves cur's packed vertices halfway back to prev's. False if the two are not the same
+// scene a moment apart (a cut), and then nothing has moved.
+static std::vector<uint8_t> g_blended;   // the draws of the last blend_batches that moved
+static bool blend_batches(const Batch& prev, Batch& cur) {
+    static std::vector<DrawKey> keys;
+    static std::vector<uint8_t> used;
+    static std::vector<std::pair<uint32_t, uint32_t>> pairs;
+    keys.clear(); pairs.clear();
+    used.assign(prev.cmds.size(), 0);
+    for (uint32_t i = 0; i < prev.cmds.size(); i++)
+        if (prev.cmds[i].type == CmdType::Draw && prev.cmds[i].vcount) keys.push_back({draw_key(prev, prev.cmds[i]), i});
+    std::sort(keys.begin(), keys.end(), [](const DrawKey& a, const DrawKey& b) { return a.v != b.v ? a.v < b.v : a.cmd < b.cmd; });
+    uint64_t total = 0, matched = 0;
+    for (uint32_t i = 0; i < cur.cmds.size(); i++) {
+        const Cmd& c = cur.cmds[i];
+        if (c.type != CmdType::Draw || !c.vcount) continue;
+        const bool ortho = (int)cur.states[c.state].proj[6] != 0;
+        if (!ortho) total += c.vcount;
+        const uint64_t k = draw_key(cur, c);
+        auto it = std::lower_bound(keys.begin(), keys.end(), k, [](const DrawKey& a, uint64_t v) { return a.v < v; });
+        const GpuVertex* v = &cur.verts[c.vfirst];
+        uint32_t best = UINT32_MAX;
+        float best_d = 1e30f;
+        for (; it != keys.end() && it->v == k; ++it) {
+            if (used[it->cmd]) continue;
+            const GpuVertex* p = &prev.verts[prev.cmds[it->cmd].vfirst];
+            float d = 0;
+            for (uint32_t n : {0u, c.vcount / 2, c.vcount - 1})
+                for (int a = 0; a < 3; a++) { const float e = v[n].pos[a] - p[n].pos[a]; d += e * e; }
+            if (d < best_d) { best_d = d; best = it->cmd; }
+        }
+        if (best == UINT32_MAX) continue;
+        // The same thing a moment ago is not far from where it is now, for its distance.
+        const GpuVertex* p = &prev.verts[prev.cmds[best].vfirst];
+        bool near_enough = true;
+        for (uint32_t n = 0; n < c.vcount && near_enough; n++) {
+            const float dx = v[n].pos[0] - p[n].pos[0], dy = v[n].pos[1] - p[n].pos[1], dz = v[n].pos[2] - p[n].pos[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (ortho) near_enough = d2 < 40.0f * 40.0f;
+            else {
+                const float r2 = v[n].pos[0] * v[n].pos[0] + v[n].pos[1] * v[n].pos[1] + v[n].pos[2] * v[n].pos[2];
+                near_enough = d2 <= 0.16f * r2 + 1.0f;
+            }
+        }
+        if (!near_enough) continue;
+        used[best] = 1;
+        pairs.push_back({i, best});
+        if (!ortho) matched += c.vcount;
+    }
+    if (total < 60 || matched * 2 < total) return false;
+    g_blended.assign(cur.cmds.size(), 0);
+    for (auto [i, j] : pairs) {
+        const Cmd& c = cur.cmds[i];
+        g_blended[i] = 1;
+        const uint32_t stride = packed_stride(draw_ntex(cur.states[c.state]));
+        const GpuVertex* v = &cur.verts[c.vfirst];
+        const GpuVertex* p = &prev.verts[prev.cmds[j].vfirst];
+        uint8_t* out = cur.packed.data() + (size_t)((int64_t)c.vfirst + c.base_vertex) * stride;
+        for (uint32_t n = 0; n < c.vcount; n++, out += stride) {
+            float m[3];
+            for (int a = 0; a < 3; a++) m[a] = 0.5f * (v[n].pos[a] + p[n].pos[a]);
+            memcpy(out, m, sizeof m);
+        }
+    }
+    return true;
+}
+
+static LateTurn (*g_late_turn)();
+void render_set_late_turn(LateTurn (*now)()) { g_late_turn = now; }
+
+// Turns a scene's packed vertices about the point its camera circles, by what the hand has
+// done since the camera was placed. With `half`, the draws blend_batches moved were seen by
+// the mean of the two scenes' cameras, and the rest by this one's.
+static void late_turn(Batch& b, const Batch* half) {
+    if (!g_late_turn || b.view_turn[2] == 0.0f) return;
+    const LateTurn now = g_late_turn();
+    const float phi = b.view_turn[3], d = std::max(0.0f, b.view_turn[2]);
+    const double wrap_yaw = 6.283185307179586 * 64;
+    float M[2][3][3];
+    bool turn[2];
+    for (int h = 0; h < 2; h++) {
+        double had_yaw = b.view_turn[0], had_pitch = b.view_turn[1];
+        float at = phi;
+        if (h && half && half->view_turn[2] != 0.0f) {
+            had_yaw -= 0.5 * std::remainder(had_yaw - half->view_turn[0], wrap_yaw);
+            had_pitch -= 0.5 * std::remainder(had_pitch - half->view_turn[1], 256.0);
+            at = 0.5f * (phi + half->view_turn[3]);
+        }
+        const float yaw = (float)std::remainder(now.yaw - had_yaw, wrap_yaw);
+        const float pitch = std::clamp(at + (float)std::remainder(now.pitch - had_pitch, 256.0), now.pitch_lo, now.pitch_hi) - at;
+        turn[h] = fabsf(yaw) < 0.7f && fabsf(pitch) < 0.7f && (yaw != 0.0f || pitch != 0.0f);
+        // Yaw about the world's up, which a camera looking down sees leaning towards it; then
+        // pitch about its own x.
+        const float uy = cosf(at), uz = sinf(at), cy = cosf(yaw), sy = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch);
+        const float Y[3][3] = {{cy, -uz * sy, uy * sy},
+                               {uz * sy, cy + uy * uy * (1 - cy), uy * uz * (1 - cy)},
+                               {-uy * sy, uz * uy * (1 - cy), cy + uz * uz * (1 - cy)}};
+        for (int k = 0; k < 3; k++) {
+            M[h][0][k] = Y[0][k];
+            M[h][1][k] = cp * Y[1][k] - sp * Y[2][k];
+            M[h][2][k] = sp * Y[1][k] + cp * Y[2][k];
+        }
+    }
+    for (size_t i = 0; i < b.cmds.size(); i++) {
+        const Cmd& c = b.cmds[i];
+        const int h = half && g_blended[i];
+        if (c.type != CmdType::Draw || !c.vcount || !turn[h]) continue;
+        const PixelState& st = b.states[c.state];
+        if ((int)st.proj[6] != 0 || !wide_full_viewport(st)) continue;
+        const uint32_t stride = packed_stride(draw_ntex(st));
+        uint8_t* p = b.packed.data() + (size_t)((int64_t)c.vfirst + c.base_vertex) * stride;
+        for (uint32_t n = 0; n < c.vcount; n++, p += stride) {
+            float v[3], o[3];
+            memcpy(v, p, sizeof v);
+            v[2] += d;
+            for (int k = 0; k < 3; k++) o[k] = M[h][k][0] * v[0] + M[h][k][1] * v[1] + M[h][k][2] * v[2];
+            o[2] -= d;
+            memcpy(p, o, sizeof o);
+        }
+    }
+}
+
+static bool g_smooth_halfway;
+bool render_smooth_second(const Batch& b) {
+    if (!g_smooth_halfway) return false;
+    for (const Cmd& c : b.cmds) if (c.type == CmdType::Draw) return false;
+    return true;
+}
+
+bool render_execute_smooth(std::unique_ptr<Batch>& b) {
+    static std::unique_ptr<Batch> prev;     // the scene before
+    static std::unique_ptr<Batch> cur;      // the scene shown halfway, to be shown whole next
+    static std::vector<uint8_t> whole;      // its vertices as they are
+    static int streak;                      // scenes in a row that were shown twice
+    static bool last_was_scene;
+    bool& halfway = g_smooth_halfway;
+    if (g_no_fog)
+        for (PixelState& st : b->states) st.bp[0xF1] &= ~(7u << 21);
+    bool scene = false;
+    const Cmd* clear = nullptr;
+    for (const Cmd& c : b->cmds) {
+        if (c.type == CmdType::Draw) scene = true;
+        if (c.type == CmdType::EfbCopy && c.copy.clear) clear = &c;
+    }
+    if (!g_smooth) {
+        prev.reset(); cur.reset(); streak = 0; halfway = false;
+        return render_execute(*b);
+    }
+    if (scene) {
+        streak = last_was_scene ? 0 : std::min(streak + 1, 100);
+        last_was_scene = true;
+        if (cur) prev = std::move(cur);
+        halfway = false;
+        cur = std::move(b);
+        if (streak >= 4 && prev) {
+            whole = cur->packed;
+            halfway = blend_batches(*prev, *cur);
+            if (halfway) late_turn(*cur, prev.get());
+        }
+        const bool r = render_execute(*cur);
+        // Drawn again, it has no textures to bring or take away, and no copies to hand back.
+        cur->new_textures.clear();
+        cur->dead_textures.clear();
+        for (Cmd& c : cur->cmds) if (c.type != CmdType::Draw) c.copy.writeback = false;
+        return r;
+    }
+    last_was_scene = false;
+    if (halfway && cur && clear) {
+        halfway = false;
+        EfbCopyCmd wipe = clear->copy;
+        wipe.writeback = false;
+        do_efb_copy(wipe);
+        cur->packed.swap(whole);
+        late_turn(*cur, nullptr);
+        execute_batch(*cur, false, nullptr, false);
+    }
+    return render_execute(*b);
 }
 
 bool render_execute(Batch& b) {

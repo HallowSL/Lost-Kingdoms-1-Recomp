@@ -2,14 +2,17 @@
 #include "input_script.h"
 #include "runtime.h"
 #include "gx/render.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+extern std::atomic<uint32_t> g_vi_retrace_count;
+
 namespace {
-struct ScriptedPress { uint32_t at, dur; uint16_t buttons; int sx, sy; };
+struct ScriptedPress { uint32_t at, dur; uint16_t buttons; int sx, sy, cx = 0, cy = 0; };
 std::vector<ScriptedPress> g_script;
 bool g_log;
 }  // namespace
@@ -41,6 +44,8 @@ void input_script_init(const char* spec) {
             else if (b == "R") p.buttons |= PAD_R; else if (b == "START") p.buttons |= PAD_START;
             else if (b == "UP") p.buttons |= PAD_UP; else if (b == "DOWN") p.buttons |= PAD_DOWN;
             else if (b == "LEFT") p.buttons |= PAD_LEFT; else if (b == "RIGHT") p.buttons |= PAD_RIGHT;
+            else if (b == "CL") p.cx = -100; else if (b == "CR") p.cx = 100;  // the C-stick
+            else if (b == "CU") p.cy = 100; else if (b == "CD") p.cy = -100;
             // SL SR SU SD push the stick all the way (100); SR19 and the like push it that far.
             else if (b.size() >= 2 && b[0] == 'S' && strchr("LRUD", b[1])) {
                 const int amount = b.size() > 2 ? atoi(b.c_str() + 2) : 100;
@@ -55,13 +60,19 @@ void input_script_init(const char* spec) {
 
 void input_script_apply(PadState& p) {
     if (g_script.empty()) return;
-    uint32_t frame = gx::g_frames_submitted.load();  // time base: presented game frames
+    // Time base: presented game frames, or the VI's fields (60 a second whatever is drawn, a
+    // movie included) with GCN_INPUT_FIELDS=1.
+    static const bool fields = getenv("GCN_INPUT_FIELDS") != nullptr;
+
+    uint32_t frame = fields ? g_vi_retrace_count.load() : gx::g_frames_submitted.load();
     for (auto& s : g_script) {
         if (frame >= s.at && frame < s.at + s.dur) {
             if (g_log) fprintf(stderr, "[input] frame %u press %04X\n", frame, s.buttons);
             p.buttons |= s.buttons;
             if (s.sx) p.stick_x = (uint8_t)(128 + s.sx);
             if (s.sy) p.stick_y = (uint8_t)(128 + s.sy);
+            if (s.cx) p.cstick_x = (uint8_t)(128 + s.cx);
+            if (s.cy) p.cstick_y = (uint8_t)(128 + s.cy);
             if (s.buttons & PAD_L) p.trig_l = 255;
             if (s.buttons & PAD_R) p.trig_r = 255;
         }

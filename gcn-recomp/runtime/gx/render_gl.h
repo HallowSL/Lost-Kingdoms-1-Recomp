@@ -2,6 +2,7 @@
 #include <vector>
 #include "render.h"
 
+struct RamFrame;
 namespace gx {
 // Upper bound on the EFB's supersampling, so that a mistyped digit in vr.txt asks for a
 // framebuffer that is merely large rather than one the device cannot allocate at all. 8
@@ -49,6 +50,7 @@ bool render_shader_cache_compiling();
 // Re-scale the EFB between frames. Call only when a whole frame is about to be drawn:
 // it discards the EFB's contents and every texture an EFB copy has produced.
 void render_set_internal_scale(int scale);
+int render_internal_scale();
 
 void render_set_window_size(int w, int h);
 
@@ -60,6 +62,27 @@ bool render_execute(Batch& b);
 
 // Frames presented so far, for tracing what a display frame is actually showing.
 uint32_t present_count();
+// Widescreen: frames with a 3D scene are drawn for a 16:9 picture. The scene sees further to
+// the sides, the 2D elements keep their shape in the middle, and one that covers the whole
+// picture (a fade, a backdrop) is stretched over all of it. Render-to-texture passes are left
+// alone, and a frame of nothing but 2D (a menu, a movie) stays 4:3.
+void render_set_wide(bool on);
+// A game that shows each picture twice shows one halfway from the last in between. The batch
+// may be kept until the next.
+void render_set_smooth(bool on);
+bool render_execute_smooth(std::unique_ptr<Batch>& b);
+// Whether a batch is the second showing of a picture whose first was the halfway one: to be
+// drawn half a game frame after it.
+bool render_smooth_second(const Batch& b);
+// For the free camera: leave the game's 2D out of a picture that has a 3D scene, its fog off.
+void render_set_scene_only(bool no_2d, bool no_fog);
+// How far the hand has turned the camera, for the smooth pictures to be turned by whatever
+// their own camera had not yet taken (Batch::view_turn as x: yaw taken, y: pitch taken,
+// z: the distance of the point the camera turns about, 0 for none and -1 for the camera itself, w: the camera's pitch).
+struct LateTurn { double yaw, pitch; float pitch_lo, pitch_hi; };
+void render_set_late_turn(LateTurn (*now)());
+// Shows a picture the CPU drew in the external framebuffer (vi_take_ram_frame).
+void render_present_ram(const RamFrame& f);
 
 
 // ---- VR ----

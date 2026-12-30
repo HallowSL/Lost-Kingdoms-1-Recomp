@@ -1,0 +1,13 @@
+# addr  C statement replacing the original instruction at addr
+# A sound group whose file is missing has no project pointer: skip it.
+800FCA3C if (c->r[3] < 0x80000000u) { c->r[3] = 0; RET(); } c->r[0] = c->lr;
+# The mouse camera and our Options row: glue.cpp.
+8000DF88 { void lk_camera(CPU*); lk_camera(c); } c->r[3] = 0x80170000u;
+80051138 { void lk_options(CPU*); lk_options(c); } c->r[0] = c->lr;
+8001D2A4 { void lk_draw_list(CPU*); lk_draw_list(c); } c->r[0] = c->lr;
+8003F5A0 { void lk_box_out(CPU*); lk_box_out(c); RET(); }
+800404D8 { void lk_find(CPU*); lk_find(c); RET(); }
+# The free camera: glue.cpp.
+8000E11C { uint32_t lk_view(CPU*); c->r[0] = lk_view(c); }
+8001EDD0 { uint32_t lk_no_sky(void); if (lk_no_sky()) RET(); } c->r[0] = c->lr;
+80049990 { uint32_t lk_frozen(void); if (lk_frozen()) goto L_80049B2C; } c->r[0] = LD8(c->r[28]);

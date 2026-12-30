@@ -1,6 +1,7 @@
 // Memory, CPU helper routines, timing and event scheduling.
 #include "runtime.h"
 #include "platform.h"
+#include "host_ui.h"
 #include "mmu.h"
 #include "modules.h"
 #include "input_log.h"
@@ -19,7 +20,7 @@ uint8_t* g_mem;
 uint8_t* g_aram;
 // Off by default: DVD, whose reads happen every frame and drown the rest of the console.
 // `--log=dvd` or `--log-all` turns them on.
-bool g_log_enabled[LOG_COUNT] = {true, true, false, false, false, false, false, false, false, false, false};
+bool g_log_enabled[LOG_COUNT] = {true, false, false, false, false, false, false, false, false, false, false};
 
 static std::mutex g_log_mutex;
 static const char* kLogNames[LOG_COUNT] = {"CPU", "OS", "HW", "DVD", "GX", "VI", "SI", "EXI", "DSP", "AI", "THR"};
@@ -50,6 +51,7 @@ void log_msg(LogCat cat, const char* fmt, ...) {
     fputc('\n', stderr);
 }
 
+void (*g_fatal_alert)(const char* text);
 void fatal(const char* fmt, ...) {
     // Formatted once rather than printed piecewise, because the text has to reach two
     // places: stderr, and the platform's own crash record. On Android stderr is a pipe
@@ -70,6 +72,7 @@ void fatal(const char* fmt, ...) {
     }
     plat_backtrace_print();
     fflush(stderr);
+    if (g_fatal_alert) { g_fatal_alert(msg); plat_exit_now(3); }
     abort();
 }
 
@@ -410,7 +413,15 @@ static int64_t g_pace_offset_ns;  // virtual time the host gave up on catching u
 static uint64_t g_vbase_ticks, g_vbase_count;
 
 bool clock_is_virtual() { return g_virtual_clock; }
-void clock_set_scale(double s) { g_time_scale = s; }
+// On the guest's thread, or before it runs. The pace changes from now on: what has passed
+// is not held against the new one.
+void clock_set_scale(double s) {
+    if (s > 0 && g_time_scale > 0) {
+        const double ns = (double)now_ticks() * (1e9 / TB_FREQ);
+        g_pace_offset_ns += (int64_t)(ns / s) - (int64_t)(ns / g_time_scale);
+    }
+    g_time_scale = s;
+}
 double clock_scale() { return g_time_scale; }
 static inline uint64_t virtual_ticks() { return g_vbase_ticks + (g_vcount - g_vbase_count) * g_ticks_per_edge; }
 void clock_set_cpu_scale(double s) {
@@ -429,6 +440,7 @@ void timing_init() {
         double s = atof(e);
         if (s >= 0) g_time_scale = s;
     }
+    if (host_ui::g_cpu_scale != 1.0) clock_set_cpu_scale(host_ui::g_cpu_scale);
     if (const char* e = getenv("GCN_CPU_SCALE")) clock_set_cpu_scale(atof(e));
     build_fn_table();
 }
@@ -456,7 +468,7 @@ extern "C" void idle_hint(CPU* c) {
         if (limit != UINT64_MAX && cur < limit) { g_vskipped += limit - cur; g_vcount = limit; }
         else g_vcount = cur + 1;
     } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        plat_sleep_ns(100000);
     }
     irq_poll(c);
 }
@@ -504,8 +516,8 @@ static void clock_log() {
 // frame, so it ran at full speed in slow motion, and the sound, delivered a virtual DMA
 // block at a time, came up short of the device's real seconds -- the dropouts. The
 // hardware would have dropped frames instead, its DSP keeping real time and the game's
-// own step growing with the frame. So in play, when virtual time has fallen more than a
-// few milliseconds behind the host's, it jumps to it: the game's next reading of the
+// own step growing with the frame. So in play, when virtual time has fallen more than
+// kCatchupNs behind the host's, it jumps to it: the game's next reading of the
 // time base sees the frame it really took, the AI DMA's blocks come due together and are
 // delivered at speed (aid_start_block), the retrace is simply late once, and the sound
 // carries on. Each jump is written to the input log with the back-edge count it was
@@ -514,7 +526,9 @@ static void clock_log() {
 // host more than kForgiveNs behind is re-anchored as it always was: a stall that size
 // is a load or a shader build, not a frame to make up.
 static const bool g_catchup = !(getenv("GCN_CATCHUP") && atoi(getenv("GCN_CATCHUP")) == 0);
-static constexpr int64_t kCatchupNs = 4000000;
+// A host that is fast enough makes up a short delay by not sleeping, and the sound ring
+// (audio.cpp) rides it out; a jump is heard, so it is kept for a delay that would drain it.
+static constexpr int64_t kCatchupNs = 30000000;
 static constexpr int64_t kForgiveNs = 100000000;
 
 static void clock_jump(uint64_t edges) {
@@ -529,6 +543,7 @@ static void clock_jump(uint64_t edges) {
 // caught up (above) or, under GCN_CATCHUP=0 or in a replay with no jump recorded here,
 // forgiven: the game then slows down instead of fast-forwarding later.
 void clock_pace() {
+    while (host_ui::g_hold.load()) plat_sleep_ns(4000000);   // the settings menu is open
     clock_log();
     if (!g_virtual_clock) return;
     if (const uint64_t edges = input_replay_take_jump(g_vcount)) clock_jump(edges);
@@ -537,7 +552,7 @@ void clock_pace() {
     int64_t ahead = virt_ns - (int64_t)host_ns() - g_pace_offset_ns;
     if (ahead > 300000) {
         if (ahead > 50000000) ahead = 50000000;
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ahead));
+        plat_sleep_ns(ahead);
     } else if (ahead < -kForgiveNs) {
         g_pace_offset_ns += ahead;  // too far behind: re-anchor
     } else if (ahead < -kCatchupNs && g_catchup && !input_replay_active()) {
