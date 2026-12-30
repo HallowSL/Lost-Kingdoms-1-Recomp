@@ -1,0 +1,23 @@
+# Builds
+build*/
+__pycache__/
+
+# Never the game: no discs, no program, nothing made from them
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.dol
+*.gtx
+*.ctm
+*.sam
+*.pps
+/rom/
+/game/
+/deps/
+
+# What the app keeps
+saves/
+*.exe
+*.zip
+.DS_Store
