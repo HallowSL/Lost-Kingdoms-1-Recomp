@@ -67,6 +67,7 @@ static void install() {
 static void give(CPU* c, uint32_t table, int cards, void (*fn)(CPU*)) {
     if (static const bool t = getenv("LK_TRACE") != nullptr; t) { static uint32_t w[4]; const uint32_t a = s_game == 1 ? 0x80173B18u : 0x80209260u; uint32_t n[4]; for (int i = 0; i < 4; i++) n[i] = LD32(a + i * 4) & (i == 1 ? 0u : ~0u); if (memcmp(n, w, 16)) { memcpy(w, n, 16); fprintf(stderr, "STATE %u: %08X %08X %08X\n", (unsigned)g_vi_retrace_count.load(), n[0], n[2], n[3]); } }
     if (static const char* t = getenv("LK_TEST_PICK"); t && *t) { unsigned a, v; if (sscanf(t, "%u=%u", &a, &v) == 2 && g_vi_retrace_count >= a) { host_ui::g_choices[s_game == 1 ? 1 : 0].value = (int)v; t = strchr(t, ','); if (t) t++; } }
+    if (static const char* t = getenv("LK_TEST_START"); t) { for (const char* q = t; q; q = strchr(q, ',') ? strchr(q, ',') + 1 : nullptr) { unsigned a, v; if (sscanf(q, "%x=%u", &a, &v) == 2 && LD16(a)) ST16(a, v); } }
     static int wait; if (++wait < 30) return; wait = 0;
     bool any = false; for (int i = 1; i < cards && !any; i++) any = (int16_t)LD16(table + i * 20 + 10) > 0;
     if (!any) return;   // no game begun

@@ -33,6 +33,8 @@ struct Fit {
 };
 std::vector<int> auto_map(const Source& s, const Creature& rig);
 Model fit(const Source& s, const Creature& rig, const Fit& f);
+// Which way each bone is turned to lie along the skeleton's, as fit() does it. map: as in Fit. ratio: the skeleton's size beside the bones'.
+std::vector<M34> turns(const std::vector<SrcBone>& bones, const std::vector<int>& role, const std::vector<int>& map, const Model& rig, float* ratio);
 
 struct View { float yaw = 0.5f, pitch = 0.15f, zoom = 1; V3 centre; float half = 1000; };   // half: what fits from the centre up
 View frame_all(const Model& m);

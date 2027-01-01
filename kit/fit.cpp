@@ -221,4 +221,22 @@ Model fit(const Source& s, const Creature& rig, const Fit& f) {
     }
     return m;
 }
+std::vector<M34> turns(const std::vector<SrcBone>& bones, const std::vector<int>& role, const std::vector<int>& map, const Model& rig, float* ratio) {
+    const int ns = (int)bones.size(); std::vector<M34> x(ns); std::vector<int> up(ns, -1), next(ns, -1); std::vector<std::vector<int>> kids(ns);
+    for (int i = 0; i < ns; i++) { int p = bones[i].parent, g = 0; while (p >= 0 && map[p] < 0 && g++ < ns) p = bones[p].parent; up[i] = p; if (p >= 0 && map[i] >= 0) kids[p].push_back(i); }
+    auto role_of = [&](int i) { for (int r = 0; r < (int)role.size(); r++) if (role[r] == i) return r; return -1; };
+    for (int i = 0; i < ns; i++) if (map[i] >= 0) {
+        if (kids[i].size() == 1) next[i] = kids[i][0];
+        else for (int k : kids[i]) { const int q = role_of(k); if (q == SPINE || q == CHEST || q == NECK || q == HEAD) { next[i] = k; break; } }
+        if (role_of(i) == HEAD) next[i] = -1;
+    }
+    float ls = 0, lr = 0;
+    for (int i = 0; i < ns; i++) if (map[i] >= 0) {
+        const int r = role_of(i), p = up[i]; const bool trunk = r == HIPS || r == SPINE || r == CHEST || r == NECK || r == HEAD; const V3 a = bones[i].pos, b = rig.bones[map[i]].pos;
+        if (next[i] >= 0) { const V3 d = bones[next[i]].pos - a, e = rig.bones[map[next[i]]].pos - b; ls += len(d); lr += len(e); if (!trunk && len(d) > 1e-6f && len(e) > 1e-6f) x[i] = turn_to(d, e); }
+        else if (p >= 0 && next[p] == i && (r < 0 || r == L_HAND || r == R_HAND)) { const V3 d = a - bones[p].pos, e = b - rig.bones[map[p]].pos; if (len(d) > 1e-6f && len(e) > 1e-6f) x[i] = turn_to(d, e); }
+    }
+    if (ratio) *ratio = ls > 1e-6f && lr > 1e-6f ? lr / ls : 1;
+    return x;
+}
 }  // namespace lk2

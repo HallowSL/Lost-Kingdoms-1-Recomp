@@ -2,7 +2,7 @@
 // A mod file is a zip: mod.txt, the picture, and the model if it is the maker's own. What
 // comes from the games is only named in it, and read from the player's own disc.
 #pragma once
-#include "fit.h"
+#include "vfx.h"
 
 namespace lk2 {
 struct Field { const char *key, *label, *help; int at, size; int lo, hi; };   // of a card's record
@@ -29,6 +29,11 @@ struct Mod {
     Source own;                       // if "own"
     std::map<int, MatEdit> mats;      // by their place in the source's materials
     std::map<int, Image> paint;       // textures repainted, by their place in the source's images
+    std::vector<ClipSet> clips;       // animations the maker brought along,
+    std::map<int, Move> moves;        // and what each of the card's own is replaced with
+    std::map<int, std::vector<Event>> events;   // what happens in an animation, where that was changed
+    std::vector<FxEdit> fx;           // effects of its own,
+    std::vector<FxPicture> fxpics;    // and pictures for them
     Fit fit; bool mapped = false;     // whether the bones were matched by hand
     Image art; bool frame = true;     // the card's picture, and whether it gets the game's frame
     int art_from = 0;                 // or the picture of one of the game's cards
@@ -47,6 +52,11 @@ std::vector<int> free_slots(int game);
 std::string card_file(int game, int n, bool versus);            // "game/ctm/e001.CTM"
 std::string katia_rig();                                         // stands for the first game's own Katia
 bool read_rig(const ReadFile& read, const std::string& path, Creature* out, std::string* why);   // path as in Mod::rig or mesh
+// The animations a mod asks for, in the creature it acts like: both in what's been read of it and in its file.
+// fx: the numbers its own effects have been given.
+bool rework(const Mod& m, const ReadFile& read, Creature* rig, std::string* why, const std::vector<int>* fx = nullptr);
+Timeline timeline_of(const Creature& c);
+void stretch_events(std::vector<Event>* v, float by);          // to an animation that takes longer or shorter
 // The model a mod asks for, on the skeleton given. tex: numbered from first_id.
 bool build(const Mod& m, const ReadFile& read, const Creature& rig, uint16_t first_id, Model* model, std::vector<Texture>* tex, std::string* why);
 // How a material of the model comes out, with everything filled in.

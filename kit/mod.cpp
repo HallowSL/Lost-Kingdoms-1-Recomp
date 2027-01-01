@@ -102,11 +102,17 @@ bool save_mod(const Mod& m, const std::string& path, std::string* why) {
     o << "donor=" << m.donor << "\nrig=" << m.rig << "\nmesh=" << m.mesh << "\ncopies=" << m.copies << "\nframe=" << m.frame << "\nart_from=" << m.art_from << "\n";
     const Fit& f = m.fit; o << "size=" << f.size << "\nthick=" << f.thick << "\nmove=" << f.move.x << " " << f.move.y << " " << f.move.z << "\nyaw=" << f.yaw << "\nown_shape=" << f.own_shape << "\nbind=" << f.bind << "\n";
     for (auto& [i, e] : m.mats) if (!(e == MatEdit{})) o << "material=" << i << " " << e.image << " " << e.sides << " " << e.wrap << " " << e.tint[0] << " " << e.tint[1] << " " << e.tint[2] << " " << e.cut << " " << e.shine << " " << e.sharp << " " << e.reflect << " " << e.scale[0] << " " << e.scale[1] << " " << e.move[0] << " " << e.move[1] << "\n";
+    for (auto& [i, v] : m.moves) o << "anim=" << i << " " << v.set << " " << v.clip << " " << v.number << " " << v.seconds << " " << v.begin << " " << v.end << " " << v.travel << " " << v.yaw << " " << v.from << "\n";
+    for (auto& [n, v] : m.events) { o << "events=" << n << "\n"; for (auto& e : v) { o << "event=" << n << " " << e.fx; for (int k : e.w) o << " " << k; o << "\n"; } }
+    for (size_t i = 0; i < m.fx.size(); i++) { const FxEdit& e = m.fx[i]; o << "fx=" << e.base << " " << e.size << " " << e.time << " " << e.speed << " " << e.tint[0] << " " << e.tint[1] << " " << e.tint[2] << " " << esc(e.name) << "\n"; for (auto& [k, v] : e.v) o << "fx.set=" << k << " " << v << "\n"; for (auto& [k, v] : e.own) o << "fx.picture=" << k << " " << v << "\n"; }
+    for (auto& p : m.fxpics) o << "fxpic=" << p.across << " " << p.down << "\n";
     if (m.mapped) { o << "map="; for (int q : f.map) o << q << " "; o << "\n"; }
     for (auto& [k, v] : m.stat) o << "stat." << k << "=" << v << "\n";
     const std::string t = o.str(); std::vector<std::pair<std::string, Bytes>> z{{"mod.txt", Bytes(t.begin(), t.end())}};
     if (m.art.ok()) z.push_back({"art.png", png(m.art)});
     if (m.mesh == "own") { z.push_back({"model.bin", pack_source(m.own)}); for (size_t i = 0; i < m.own.images.size(); i++) if (!m.paint.count((int)i)) z.push_back({"texture" + std::to_string(i) + ".png", png(m.own.images[i])}); }
+    for (size_t i = 0; i < m.fxpics.size(); i++) if (m.fxpics[i].im.ok()) z.push_back({"effect" + std::to_string(i) + ".png", png(m.fxpics[i].im)});
+    for (size_t i = 0; i < m.clips.size(); i++) z.push_back({"clips" + std::to_string(i) + ".bin", pack_clips(m.clips[i])});
     for (auto& [i, im] : m.paint) z.push_back({"texture" + std::to_string(i) + ".png", png(im)});
     return spit(path, zip(z)) || fail(why, "The file couldn't be written.");
 }
@@ -123,6 +129,13 @@ bool load_mod(const std::string& path, Mod* m, std::string* why) {
         else if (k == "size") m->fit.size = r; else if (k == "thick") m->fit.thick = r; else if (k == "move") sscanf(v.c_str(), "%f %f %f", &m->fit.move.x, &m->fit.move.y, &m->fit.move.z); else if (k == "yaw") m->fit.yaw = r; else if (k == "own_shape") m->fit.own_shape = n; else if (k == "bind") m->fit.bind = n;
         else if (k == "map") { std::istringstream s(v); int x; while (s >> x) m->fit.map.push_back(x); m->mapped = true; }
         else if (k == "material") { MatEdit e; int i; if (sscanf(v.c_str(), "%d %d %d %d %f %f %f %f %f %f %f %f %f %f %f", &i, &e.image, &e.sides, &e.wrap, &e.tint[0], &e.tint[1], &e.tint[2], &e.cut, &e.shine, &e.sharp, &e.reflect, &e.scale[0], &e.scale[1], &e.move[0], &e.move[1]) == 15) { e.wrap = std::clamp(e.wrap, -1, 2); m->mats[i] = e; } }
+        else if (k == "events") m->events[n];
+        else if (k == "event") { std::istringstream q(v); int a = 0, x; Event e; q >> a >> e.fx; for (int16_t& w : e.w) if (q >> x) w = (int16_t)x; if (q || q.eof()) m->events[a].push_back(e); }
+        else if (k == "fx") { FxEdit e; int c = 0; if (sscanf(v.c_str(), "%d %f %f %f %f %f %f %n", &e.base, &e.size, &e.time, &e.speed, &e.tint[0], &e.tint[1], &e.tint[2], &c) >= 7) { if (c > 0 && c <= (int)v.size()) e.name = unesc(v.substr(c)); e.size = std::clamp(e.size, .01f, 100.f); e.time = std::clamp(e.time, .05f, 20.f); m->fx.push_back(e); } }
+        else if (k == "fx.set" && !m->fx.empty()) { const size_t g = v.find(' '); if (g != std::string::npos) m->fx.back().v[v.substr(0, g)] = (float)atof(v.c_str() + g); }
+        else if (k == "fx.picture" && !m->fx.empty()) { int a, b; if (sscanf(v.c_str(), "%d %d", &a, &b) == 2) m->fx.back().own[a] = b; }
+        else if (k == "fxpic") { FxPicture p; sscanf(v.c_str(), "%d %d", &p.across, &p.down); p.across = std::clamp(p.across, 1, 16); p.down = std::clamp(p.down, 1, 16); m->fxpics.push_back(p); }
+        else if (k == "anim") { Move e; int i, c = 0; if (sscanf(v.c_str(), "%d %d %d %d %f %f %f %d %f %n", &i, &e.set, &e.clip, &e.number, &e.seconds, &e.begin, &e.end, &e.travel, &e.yaw, &c) == 9) { if (c > 0 && c <= (int)v.size()) e.from = v.substr(c); m->moves[i] = e; } }
         else if (k.rfind("stat.", 0) == 0) m->stat[k.substr(5)] = n;
     }
     if (format != 1) return fail(why, "This file is from a newer version of the creator.");
@@ -131,6 +144,9 @@ bool load_mod(const std::string& path, Mod* m, std::string* why) {
     int images = 0;
     if (m->mesh == "own") { if (!unpack_source(z["model.bin"], &m->own)) return fail(why, "The model in this file is damaged."); for (auto& q : m->own.mats) images = std::max(images, q.image + 1); images = std::min(images, 64); m->own.images.resize(images); }
     for (auto& [n, d] : z) { int k; if (sscanf(n.c_str(), "texture%d.png", &k) == 1 && k >= 0 && k < 64) { Image im; if (!load_image(d.data(), d.size(), &im)) continue; if (m->mesh == "own") { if (k < images) m->own.images[k] = im; } else m->paint[k] = im; } }
+    for (size_t i = 0; i < m->fxpics.size(); i++) { const Bytes& q = z["effect" + std::to_string(i) + ".png"]; if (!q.empty()) load_image(q.data(), q.size(), &m->fxpics[i].im); }
+    for (auto& [a, v] : m->events) for (Event& e : v) if (e.fx >= (int)m->fx.size()) e.fx = -1;
+    for (int i = 0; i < 200 && z.count("clips" + std::to_string(i) + ".bin"); i++) { ClipSet c; if (!unpack_clips(z["clips" + std::to_string(i) + ".bin"], &c)) return fail(why, "An animation in this file is damaged."); m->clips.push_back(std::move(c)); }
     m->from = path;
     return true;
 }
@@ -189,7 +205,33 @@ MatEdit mat_now(const Mod& m, const Source& s, const Model& b, int i) {
     const bool on = one || t.raw[0] & 1; if (e.shine < 0) e.shine = on ? rdf(t.raw + f) : 0; if (e.sharp < 0) e.sharp = on && rdf(t.raw + f + 4) > 0 ? rdf(t.raw + f + 4) : 16; if (e.reflect < 0) e.reflect = 0;
     return e;
 }
-static int power2(int n) { int p = 8; while (p < n && p < 256) p *= 2; return p; }
+static Bytes part(const Pack& p, size_t i) { return i < p.at.size() && p.at[i] ? Bytes(p.bytes.begin() + p.at[i], p.bytes.begin() + p.at[i] + p.size[i]) : Bytes{}; }
+static std::string plain_name(std::string s) { const size_t c = s.find_last_of(":|"); if (c != std::string::npos) s = s.substr(c + 1); for (char& q : s) if (q >= 'A' && q <= 'Z') q += 32; return s; }
+Timeline timeline_of(const Creature& c) { Timeline t; Pack all, body; if (read_pack(c.file, 0, &all) && all.at.size() > 1 && read_pack(c.file, all.at[1], &body)) read_timeline(part(body, 2), &t); return t; }
+void stretch_events(std::vector<Event>* v, float by) { for (Event& e : *v) { e.w[2] = (int16_t)std::lround(e.w[2] * by); if (e.w[3] > 0) e.w[3] = (int16_t)std::max(1L, std::lround(e.w[3] * by)); } }
+bool rework(const Mod& m, const ReadFile& read, Creature* rig, std::string* why, const std::vector<int>* fx) {
+    if (m.moves.empty() && m.events.empty()) return true;
+    Pack all, body; if (!read_pack(rig->file, 0, &all) || all.at.size() < 2 || !read_pack(rig->file, all.at[1], &body)) return fail(why, "The animations of the card it acts like can't be read.");
+    std::vector<Bytes> p; for (size_t i = 0; i < body.at.size(); i++) p.push_back(part(body, i)); std::map<std::string, Creature> theirs; Timeline line; const bool lined = p.size() > 2 && read_timeline(p[2], &line);
+    for (auto& [n, v] : m.moves) for (Anim& a : rig->anims) if (a.number == n && n < (int)p.size()) {
+        const float was = a.frames;
+        if (!v.from.empty()) {
+            auto it = theirs.find(v.from); if (it == theirs.end()) { Creature c; if (!read_rig(read, v.from, &c, why)) continue; it = theirs.emplace(v.from, std::move(c)).first; } const Creature& c = it->second;
+            const Anim* by = nullptr; for (auto& q : c.anims) if (q.number == v.number) by = &q; if (!by) continue;
+            if (same_bones(c.model, rig->model) && by->tracks.size() == a.tracks.size()) a = stretch(a, *by, v); else a = retarget(*rig, a, clips_of(c, v.number), 0, {}, v);
+        } else if (v.set >= 0 && v.set < (int)m.clips.size() && v.clip >= 0 && v.clip < (int)m.clips[v.set].clips.size()) {
+            const ClipSet& s = m.clips[v.set]; std::vector<int> map;   // the same bones as the maker's model has: matched in the same way
+            if (m.mesh == "own" && m.fit.map.size() == m.own.bones.size()) { std::map<std::string, int> by; int want = 0, got = 0; for (size_t i = 0; i < m.own.bones.size(); i++) if (m.fit.map[i] >= 0) { by[plain_name(m.own.bones[i].name)] = m.fit.map[i]; want++; } map.assign(s.bones.size(), -1); for (size_t i = 0; i < s.bones.size(); i++) { auto q = by.find(plain_name(s.bones[i].name)); if (q != by.end()) { map[i] = q->second; got++; } } if (!want || got < want * .6f) map.clear(); }
+            a = retarget(*rig, a, s, v.clip, map, v);
+        } else continue;
+        p[n] = write_anim(a, p[n]); if (auto l = line.at.find(n); l != line.at.end() && a.frames != was && !m.events.count(n)) stretch_events(&l->second, a.frames / std::max(was, 1.f));
+    }
+    for (auto& [n, v] : m.events) { auto& to = line.at[n] = v; for (size_t i = to.size(); i--;) { Event& e = to[i]; if (e.kind() == EV_FX && e.fx >= 0) { if (fx && e.fx < (int)fx->size() && (*fx)[e.fx] >= 0) e.w[11] = (int16_t)(*fx)[e.fx]; else { to.erase(to.begin() + i); continue; } } const int joints_ = rig->anims.empty() ? 1 : (int)rig->anims[0].tracks.size(); if (e.w[4] < 0 || e.w[4] >= joints_) e.w[4] = 0; if (e.kind() < 1 || e.kind() > (m.game == 1 ? 3 : 4) || (e.kind() == EV_FX && e.fx < 0 && (e.w[11] < 0 || e.w[11] > (m.game == 1 ? 255 : 1022)))) to.erase(to.begin() + i); } }
+    if (lined) p[2] = write_timeline(line);
+    const Bytes b = make_pack(p); Bytes f(rig->file.begin(), rig->file.begin() + all.at[1]); f.insert(f.end(), b.begin(), b.end()); while (f.size() & 31) f.push_back(0); wr32(&f[0], (uint32_t)f.size()); rig->file = f;
+    return true;
+}
+static int power2(int n, int most) { int p = 8; while (p < n && p < most) p *= 2; return p; }
 bool build(const Mod& m, const ReadFile& read, const Creature& rig, uint16_t first, Model* model, std::vector<Texture>* tex, std::string* why) {
     tex->clear();
     Creature game; Source src; const Source* s = &m.own; const bool same = m.mesh.empty();
@@ -201,6 +243,8 @@ bool build(const Mod& m, const ReadFile& read, const Creature& rig, uint16_t fir
     std::map<std::string, int> at;
     const std::vector<Material> theirs = same ? rig.model.mats : m.mesh != "own" ? game.model.mats : std::vector<Material>{};
     const std::vector<Texture>& ttex = same ? rig.tex : game.tex; const bool one = model->game == 1;
+    // Characters have room of their own, past the console's memory; cards share the console's with everything else.
+    int most = m.character ? 1024 : 256; for (; most > 256; most /= 2) { size_t sum = 0; for (const Image& im : s->images) sum += (size_t)power2(im.w, most) * power2(im.h, most) * 2 / 3; if (sum < 2500000) break; }
     for (size_t i = 0; i < model->mats.size(); i++) {
         const SrcMat q = i < s->mats.size() ? s->mats[i] : SrcMat{}; const auto ed = m.mats.find((int)i); const MatEdit e = ed == m.mats.end() ? MatEdit{} : ed->second;
         if (e.scale[0] != 1 || e.scale[1] != 1 || e.move[0] != 0 || e.move[1] != 0) {
@@ -217,7 +261,7 @@ bool build(const Mod& m, const ReadFile& read, const Creature& rig, uint16_t fir
             const Image& from = p != m.paint.end() ? p->second : s->images[pic];
             if (keep) { snprintf(key, sizeof key, "game %d %d", keep->id, e.wrap); k = add(key, [&](uint16_t id) { Texture t = *keep; t.id = id; wr16(&t.raw[8], id); if (e.wrap >= 0) t.raw[20] = (uint8_t)((t.raw[20] & 15) | e.wrap << 6 | e.wrap << 4); return t; }); }
             else { snprintf(key, sizeof key, "picture %d %d %.3f %.3f %.3f %.3f", pic, wrap, e.tint[0], e.tint[1], e.tint[2], e.cut); k = add(key, [&](uint16_t id) {
-                Image im = resize(from, power2(from.w), power2(from.h)); shade(im); if (e.cut >= 0) for (size_t a = 3; a < im.rgba.size(); a += 4) im.rgba[a] = im.rgba[a] >= e.cut * 255 ? 255 : 0; return encode(id, im, GX_CMPR, 3, wrap); }); }
+                Image im = resize(from, power2(from.w, most), power2(from.h, most)); shade(im); if (e.cut >= 0) for (size_t a = 3; a < im.rgba.size(); a += 4) im.rgba[a] = im.rgba[a] >= e.cut * 255 ? 255 : 0; return encode(id, im, GX_CMPR, 3, wrap); }); }
             const int lim = e.cut < 0 ? 128 : std::max(0, (int)std::ceil(e.cut * 255)); for (size_t a = 3; a < from.rgba.size() && !holes; a += 4) holes = from.rgba[a] < lim;
         } else {
             uint8_t c[4]; for (int j = 0; j < 4; j++) c[j] = (uint8_t)std::clamp(q.rgba[j] * 255 + .5f, 0.f, 255.f); if (q.image >= 0) c[0] = c[1] = c[2] = 200; if (tinted) for (int j = 0; j < 3; j++) c[j] = (uint8_t)std::clamp(e.tint[j] * 255 + .5f, 0.f, 255.f);
@@ -300,7 +344,7 @@ static void set_stats(const Mod& m, Bytes& r) { for (const Field& f : fields(m.g
 Gave install(int game, const std::vector<Mod>& mods, std::map<std::string, int>* slots, const ReadFile& read, const PutFile& put) {
     Gave g; const auto free = free_slots(game); std::set<int> used; for (const Mod& m : mods) if (!m.character && slots->count(m.uid)) used.insert((*slots)[m.uid]);
     auto say = [&](const Mod& m, const std::string& s) { g.notes.push_back((m.name.empty() ? std::string("A mod") : m.name) + ": " + s); };
-    uint16_t next = 30000; std::string why; Tables t2; Strings name, about, atk[3]; Pack crd[2]; std::vector<Bytes> rec[2]; Bytes b, exp; std::vector<Bytes> art; Pack ap; bool cards = false, ready = false;
+    uint16_t next = 30000; std::string why; Tables t2; Strings name, about, atk[3]; Pack crd[2]; std::vector<Bytes> rec[2]; Bytes b, exp; std::vector<Bytes> art; Pack ap; bool cards = false, ready = false; FxWriter fx;
     auto prepare = [&]() {
         if (ready) return cards; ready = true;
         if (!read(card_pack(game), &b) || !read_pack(b, 0, &ap)) return false;
@@ -317,11 +361,19 @@ Gave install(int game, const std::vector<Mod>& mods, std::map<std::string, int>*
         int slot = slots->count(m.uid) ? (*slots)[m.uid] : 0; if (std::find(free.begin(), free.end(), slot) == free.end()) slot = 0;
         for (int f : free) if (!slot && !used.count(f)) slot = f;
         if (!slot) { say(m, "There's no room for more cards."); continue; }
-        const std::string from = card_file(game, m.donor, false); if (!read_rig(read, from, &rig, &why) || !build(m, read, rig, next, &model, &tex, &why)) { say(m, why); continue; }
-        const Bytes f = write_creature(rig, model, tex, &why); if (f.empty()) { say(m, why); continue; }
-        put(card_file(game, slot, false), f);
-        Creature small; if (read_rig(read, card_file(game, m.donor, true), &small, &why)) { Model mm; std::vector<Texture> tt; if (build(m, read, small, next, &mm, &tt, &why)) { const Bytes q = write_creature(small, mm, tt, &why); if (!q.empty()) put(card_file(game, slot, true), q); } }
-        next = (uint16_t)(next + tex.size());
+        const std::string from = card_file(game, m.donor, false); if (!read_rig(read, from, &rig, &why)) { say(m, why); continue; }
+        // Its own effects: their pictures go along in the creature's file, so they're there whenever it is.
+        std::vector<Texture> also; std::vector<int> number(m.fx.size(), -1); uint16_t at = (uint16_t)(next + 200);
+        for (size_t i = 0; i < m.fx.size(); i++) {
+            bool used = false; for (auto& [a, v] : m.events) for (auto& e : v) used |= e.kind() == EV_FX && e.fx == (int)i; if (!used) continue;
+            if (!fx.open(game, read, &why)) { say(m, why); break; } std::map<int, int> ids; const auto l = fx_made(fx.table, m.fx[i], m.fxpics);
+            for (auto& [k, pic] : m.fx[i].own) if (k >= 0 && k < (int)l.size() && l[k].sprite && pic >= 0 && pic < (int)m.fxpics.size() && m.fxpics[pic].im.ok()) { ids[k] = at; for (const Image& im : fx_frames(m.fxpics[pic], fx_glows(game, l[k]))) also.push_back(encode(at++, im, GX_RGB5A3, 1)); }
+            number[i] = fx.add(m.fx[i], m.fxpics, ids, &why); if (number[i] < 0) say(m, why);
+        }
+        auto make = [&](Creature& r, bool must) { Model mo; std::vector<Texture> t; if (!rework(m, read, &r, &why, &number) || !build(m, read, r, next, &mo, &t, &why)) { if (must) say(m, why); return Bytes{}; } if (must) { model = mo; tex = t; } t.insert(t.end(), also.begin(), also.end()); const Bytes f = write_creature(r, mo, t, &why); if (f.empty() && must) say(m, why); return f; };
+        const Bytes f = make(rig, true); if (f.empty()) continue; put(card_file(game, slot, false), f);
+        Creature small; if (read_rig(read, card_file(game, m.donor, true), &small, &why)) { const Bytes q = make(small, false); if (!q.empty()) put(card_file(game, slot, true), q); }
+        next = (uint16_t)(also.empty() ? next + tex.size() : at);
         char s[64]; for (const char* e : {"pps", "sam"}) { char q[64]; snprintf(q, sizeof q, "sound/e%03d.%s", m.donor, e); snprintf(s, sizeof s, "sound/e%03d.%s", slot, e); Bytes d; if (read(q, &d)) put(s, d); }
         const Texture pic = encode((uint16_t)(0x1388 + slot), card_art(m, read), GX_CMPR, 1);
         if (game == 2) { snprintf(s, sizeof s, "game/card/ec%03d.gtx", slot); put(s, pic.raw); }
@@ -344,6 +396,7 @@ Gave install(int game, const std::vector<Mod>& mods, std::map<std::string, int>*
         used.insert(slot); (*slots)[m.uid] = slot; pl.slot = slot; g.cards.push_back(pl);
     }
     if (g.cards.empty()) return g;
+    if (fx.changed) put("game/rune.pdg", fx.file());
     put(card_pack(game), make_pack(art));
     if (game == 2) { t2.text[TEXT_NAME] = write_strings(name); t2.text[TEXT_CARD] = write_strings(about); for (int i = 0; i < 3; i++) t2.text[TEXT_ATTACK1 + i] = write_strings(atk[i]); put("game/rune.pdm", write_tables(t2)); }
     else {
