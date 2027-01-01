@@ -443,6 +443,7 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG |
                                                   (gl_debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0));
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    if (host_ui::g_early) host_ui::g_early();
     settings::load("saves/settings.ini");
     int win_w = 1280, win_h = 960;
     settings::window_size(&win_w, &win_h);

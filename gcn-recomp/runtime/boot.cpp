@@ -1,5 +1,8 @@
 // Boot: emulate what the IPL + apploader leave behind, load the DOL, start __start.
 #include "runtime.h"
+#include "disc_files.h"
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 static uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -10,6 +13,15 @@ uint32_t boot_load(const char* iso_path) {
     di_init(iso_path);
     uint8_t hdr[0x440];
     if (!iso_read(0, hdr, sizeof(hdr))) fatal("cannot read disc header");
+    if (disc::g_ready) disc::g_ready();
+    if (const char* e = getenv("GCN_DISC_PUT")) {   // for trying things: "game/a.bin=/tmp/a.bin,..."
+        for (std::string s = e; !s.empty();) {
+            const size_t c = s.find(','); const std::string one = s.substr(0, c); s = c == std::string::npos ? "" : s.substr(c + 1);
+            const size_t q = one.find('='); if (q == std::string::npos) continue;
+            std::vector<uint8_t> d; if (FILE* f = fopen(one.substr(q + 1).c_str(), "rb")) { uint8_t t[4096]; size_t n; while ((n = fread(t, 1, sizeof(t), f)) > 0) d.insert(d.end(), t, t + n); fclose(f); disc::put(one.substr(0, q), d); }
+        }
+    }
+    const std::vector<uint8_t> table = disc::table();
     uint32_t dol_off = be32(hdr + 0x420), fst_off = be32(hdr + 0x424), fst_size = be32(hdr + 0x428), fst_max = be32(hdr + 0x42C);
     LOG(LOG_OS, "disc %.6s \"%s\" dol@%X fst@%X size %X", (const char*)hdr, (const char*)hdr + 0x20, dol_off, fst_off, fst_size);
     if (memcmp(hdr, GCN_DISC_ID, 6) != 0) fatal("this build was recompiled from disc %s, not %.6s", GCN_DISC_ID, (const char*)hdr);
@@ -46,13 +58,17 @@ uint32_t boot_load(const char* iso_path) {
     uint32_t bi2_addr = 0x817FE000;
     iso_read(0x440, mem_ptr(bi2_addr), 0x2000);
     mem_w32(0x800000F4, bi2_addr);
+    if (!table.empty()) { fst_size = (uint32_t)table.size(); fst_max = std::max(fst_max, fst_size); }
     uint32_t fst_addr = (bi2_addr - fst_max) & ~0x1Fu;
-    iso_read(fst_off, mem_ptr(fst_addr), fst_size);
+    if (table.empty()) iso_read(fst_off, mem_ptr(fst_addr), fst_size); else memcpy(mem_ptr(fst_addr), table.data(), table.size());
     mem_w32(0x80000038, fst_addr);
     mem_w32(0x8000003C, fst_max);
     mem_w32(0x80000034, fst_addr);          // arena hi
     LOG(LOG_OS, "entry %08X, FST at %08X, BI2 at %08X", entry, fst_addr, bi2_addr);
 
+    if (disc::g_loaded) disc::g_loaded();
+    if (const char* e = getenv("GCN_POKE16"))   // for trying things: "80152642=184,..."
+        for (const char* q = e; q; q = strchr(q, ',') ? strchr(q, ',') + 1 : nullptr) { unsigned a, v; if (sscanf(q, "%x=%u", &a, &v) == 2) { uint8_t* m = (uint8_t*)mem_ptr(a); m[0] = (uint8_t)(v >> 8); m[1] = (uint8_t)v; } }
     vi_init();
     si_init();
     exi_init();

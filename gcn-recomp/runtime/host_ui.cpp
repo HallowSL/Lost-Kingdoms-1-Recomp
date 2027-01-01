@@ -19,6 +19,7 @@ static float g_free_eye[3], g_free_pitch, g_free_yaw, g_free_wheel;
 RowStyle g_row{};
 Choice g_choices[2];
 const char* g_choices_note = nullptr;
+void (*g_early)() = nullptr;
 bool g_half_rate = false;
 float g_lift = 1.0f;
 bool g_app = false;

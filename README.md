@@ -14,6 +14,7 @@ levels are in this repository or its releases. Please don't ask for the game or 
 | Mouse camera | Turn the camera with the mouse |
 | Free camera | Fly around the levels, past where the game lets you go |
 | Characters | The four outfits of the two-player mode for Katia |
+| Custom cards and characters | Made with [Lost Kingdoms Creator](https://github.com/HallowSL/Lost-Kingdoms-Creator) |
 | Controls | Keyboard, mouse and controller, all changeable |
 
 All of it is under PC Settings in the game's own Options menu, or F1.
@@ -47,6 +48,18 @@ Windows may warn about an unknown publisher.
 The memory card, settings and a log are kept in `saves`, next to the program. If something goes
 wrong, please attach `saves/log.txt` to an issue.
 
+## Custom cards and characters
+
+[Lost Kingdoms Creator](https://github.com/HallowSL/Lost-Kingdoms-Creator) makes them and puts them in. Files from
+other people, `.lkcard` and `.lkchar`, go in a folder called `mods` next to `lostkingdoms1.exe`.
+
+- **Cards:** you're given copies the first time you play with them. Put them in a deck as usual.
+- **Characters:** press F1, open **Game**, and choose one under **Play as**. It changes at once, in
+  levels, battles, shops and the story's scenes.
+- While custom cards are in, your game is saved in `saves/custom`, starting from a copy of your own
+  saves. Take the cards out and you're back to your own.
+- `mods/log.txt` says what was loaded, and what wasn't and why.
+
 ## Building
 
 The build translates the program on **your** disc into C and compiles that, so it needs the disc
@@ -77,6 +90,8 @@ file picker: give the disc on the command line or put it in a `rom` folder.
 |---|---|
 | `src/glue.cpp` | The mouse camera, the Options row, the characters and other changes to the game |
 | `src/cull.h`, `src/freecam.h` | Drawing what 16:9 and a free camera can see; the free camera |
+| `src/custom.h`, `src/person.h` | Custom cards; who the player is seen as, and swapping their model as it's drawn |
+| `kit/` | Reading and writing the game's formats, shared with the creator |
 | `src/disc.cpp` | Finding, checking and asking for the player's disc |
 | `recomp/patches.txt` | The places where the game's own code is changed or calls ours |
 | `analysis/symbols.txt` | Where the game's functions begin and end |

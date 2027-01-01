@@ -9,9 +9,11 @@ static bool g_busy;
 #include "dtk.h"
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
+#include "../disc_files.h"
 
 // The image is a plain .iso, or a CISO: a 0x8000-byte header -- "CISO", a little-endian
 // block size, then one byte per block saying whether that block is stored -- followed by
@@ -86,7 +88,20 @@ static void dir_init(const std::string& root) {
     LOG(LOG_DVD, "extracted disc %s: %zu files", root.c_str(), g_dir.size());
 }
 
+// What a game's own code put in (disc_files.h), past the end of any disc.
+static constexpr uint64_t kPutBase = 0x60000000;
+struct PutFile { std::string path; std::vector<uint8_t> data; uint64_t off; };
+static std::vector<PutFile> g_put;
+
 bool iso_read(uint64_t offset, void* dst, uint32_t len) {
+    if (offset >= kPutBase) {
+        memset(dst, 0, len);
+        for (const PutFile& f : g_put) if (offset < f.off + f.data.size() && offset + len > f.off) {
+            const uint64_t a = std::max(offset, f.off), b = std::min<uint64_t>(offset + len, f.off + f.data.size());
+            memcpy((uint8_t*)dst + (a - offset), &f.data[(size_t)(a - f.off)], (size_t)(b - a));
+        }
+        return true;
+    }
     if (!g_dir.empty()) return dir_read(offset, (uint8_t*)dst, len);
     if (!g_ciso_block) return plat_read_at(g_iso, offset, dst, len);
     uint8_t* p = (uint8_t*)dst;
@@ -120,6 +135,83 @@ void di_init(const char* iso_path) {
         LOG(LOG_DVD, "CISO image: %u-byte blocks, %d stored", g_ciso_block, stored);
     }
 }
+
+namespace disc {
+void (*g_ready)();
+void (*g_loaded)();
+namespace {
+struct Node { std::string name; bool dir = false; uint32_t off = 0, len = 0; std::vector<Node> kids; };
+uint32_t be(const uint8_t* q) { return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; }
+void wb(std::vector<uint8_t>& v, uint32_t x) { for (int i = 24; i >= 0; i -= 8) v.push_back((uint8_t)(x >> i)); }
+std::string low(std::string s) { for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; }
+Node g_root; bool g_read;
+void need() {
+    if (g_read) return;
+    g_read = true; g_root.dir = true;
+    uint8_t h[8]; if (!iso_read(0x424, h, 8)) return;
+    const uint32_t len = be(h + 4); if (len < 12 || len > 0x1000000) return;
+    std::vector<uint8_t> t(len); if (!iso_read(be(h), t.data(), len)) return;
+    const uint32_t n = be(&t[8]); if ((uint64_t)n * 12 > len) return;
+    std::function<void(Node&, uint32_t, uint32_t)> walk = [&](Node& d, uint32_t i, uint32_t end) {
+        while (i < end && i < n) {
+            const uint8_t* e = &t[i * 12]; Node k; k.dir = e[0] != 0; k.off = be(e + 4); k.len = be(e + 8);
+            for (size_t o = (size_t)n * 12 + (be(e) & 0xFFFFFF); o < t.size() && t[o]; o++) k.name.push_back((char)t[o]);
+            const uint32_t next = k.dir ? std::max(k.len, i + 1) : i + 1;
+            if (k.dir) walk(k, i + 1, k.len);
+            d.kids.push_back(std::move(k)); i = next;
+        }
+    };
+    walk(g_root, 1, n);
+}
+Node* find(const std::string& path, Node** folder, std::string* leaf) {
+    need(); Node* d = &g_root; size_t a = 0;
+    for (;;) {
+        const size_t b = path.find('/', a); const std::string part = low(path.substr(a, b == std::string::npos ? b : b - a)); Node* hit = nullptr;
+        for (Node& k : d->kids) if (low(k.name) == part) hit = &k;
+        if (b == std::string::npos) { if (folder) *folder = d; if (leaf) *leaf = path.substr(a); return hit; }
+        if (!hit || !hit->dir) { if (folder) *folder = nullptr; return nullptr; }
+        d = hit; a = b + 1;
+    }
+}
+}  // namespace
+bool read(const std::string& path, std::vector<uint8_t>* out) {
+    Node* f = find(path, nullptr, nullptr); if (!f || f->dir) return false;
+    out->assign(f->len, 0); return f->len == 0 || iso_read(f->off, out->data(), f->len);
+}
+void put(const std::string& path, std::vector<uint8_t> data) {
+    Node* d = nullptr; std::string leaf; Node* f = find(path, &d, &leaf);
+    if (!f) { if (!d) { fprintf(stderr, "[disc] no folder for %s\n", path.c_str()); return; } d->kids.push_back({leaf}); f = &d->kids.back(); }
+    uint64_t at = kPutBase; for (const PutFile& q : g_put) at = std::max<uint64_t>(at, (q.off + q.data.size() + 0x7FFF) & ~0x7FFFull);
+    f->off = (uint32_t)at; f->len = (uint32_t)data.size();
+    g_put.push_back({path, std::move(data), at});
+    if (getenv("GCN_DISC_LOG")) fprintf(stderr, "[disc] put %s: %u bytes\n", path.c_str(), f->len);
+}
+std::vector<std::string> list() {
+    need(); std::vector<std::string> r;
+    std::function<void(const Node&, const std::string&)> walk = [&](const Node& d, const std::string& at) { for (const Node& k : d.kids) if (k.dir) walk(k, at + k.name + "/"); else r.push_back(at + k.name); };
+    walk(g_root, ""); return r;
+}
+uint32_t entry(const std::string& path) {
+    need(); uint32_t n = 1, hit = 0xFFFFFFFF; const std::string want = low(path);
+    std::function<void(const Node&, const std::string&)> walk = [&](const Node& d, const std::string& at) { for (const Node& k : d.kids) { if (!k.dir && low(at + k.name) == want) hit = n; n++; if (k.dir) walk(k, at + k.name + "/"); } };
+    walk(g_root, ""); return hit;
+}
+std::vector<uint8_t> table() {
+    std::vector<uint8_t> t; if (g_put.empty()) return t;
+    struct E { uint32_t a, b, c; }; std::vector<E> e; std::vector<uint8_t> names;
+    std::function<void(const Node&, uint32_t)> walk = [&](const Node& d, uint32_t me) {
+        for (const Node& k : d.kids) {
+            const uint32_t i = (uint32_t)e.size(); e.push_back({(k.dir ? 1u << 24 : 0u) | (uint32_t)names.size(), k.dir ? me : k.off, k.len});
+            names.insert(names.end(), k.name.begin(), k.name.end()); names.push_back(0);
+            if (k.dir) { walk(k, i); e[i].c = (uint32_t)e.size(); }
+        }
+    };
+    e.push_back({1u << 24, 0, 0}); walk(g_root, 0); e[0].c = (uint32_t)e.size();
+    for (const E& q : e) { wb(t, q.a); wb(t, q.b); wb(t, q.c); }
+    t.insert(t.end(), names.begin(), names.end()); while (t.size() & 31) t.push_back(0);
+    return t;
+}
+}  // namespace disc
 
 static void di_update_irq() {
     bool irq = ((g_disr & 0x10) && (g_disr & 0x08)) || ((g_disr & 0x04) && (g_disr & 0x02)) ||

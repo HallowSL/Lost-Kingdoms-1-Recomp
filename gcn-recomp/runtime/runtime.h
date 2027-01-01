@@ -21,6 +21,7 @@ extern void (*g_fatal_alert)(const char* text);
 
 // ---- memory ----
 constexpr uint32_t RAM_SIZE = 0x01800000;
+constexpr uint32_t MEM_END = 0x02000000;   // with what a game's own code may keep past the console's memory (cpu.cpp)
 constexpr uint32_t ARAM_SIZE = 0x01000000;
 constexpr uint32_t LC_BASE = 0x20000000;   // locked cache (guest 0xE0000000)
 // The locked cache is 16KB, but what backs the window is wider. Code that keeps a buffer

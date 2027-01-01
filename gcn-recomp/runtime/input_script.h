@@ -17,3 +17,4 @@ void input_script_init(const char* spec = nullptr);
 
 // Overlays any press that is active at the current presented-frame count.
 void input_script_apply(PadState& p);
+void input_script_mark();   // from here on, the presses written "@fields:..." and no others

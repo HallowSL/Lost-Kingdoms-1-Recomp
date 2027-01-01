@@ -11,3 +11,5 @@
 8000E11C { uint32_t lk_view(CPU*); c->r[0] = lk_view(c); }
 8001EDD0 { uint32_t lk_no_sky(void); if (lk_no_sky()) RET(); } c->r[0] = c->lr;
 80049990 { uint32_t lk_frozen(void); if (lk_frozen()) goto L_80049B2C; } c->r[0] = LD8(c->r[28]);
+# Who the player is seen as: glue.cpp.
+8001CE98 { uint32_t lk_model(CPU*, uint32_t, uint32_t); c->r[30] = lk_model(c, LD32(c->r[27] + 12u), c->r[24]); }

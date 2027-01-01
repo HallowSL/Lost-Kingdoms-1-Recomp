@@ -4,11 +4,37 @@
 #include "host_ui.h"
 #include "cull.h"
 #include "freecam.h"
+#include "person.h"
 #include <algorithm>
 #include <cmath>
 extern "C" {
 void fn_80057BD0(CPU* c);
 void fn_80057BA4(CPU* c);
+void fn_8005EB4C(CPU* c);
+void fn_80040440(CPU* c);
+void fn_800DE090(CPU* c);
+void fn_800DE34C(CPU* c);
+}
+// Which card numbers there are is written into the game in some forty places, each a table of
+// where to go for 0 to 60. The numbers given to custom cards go where the others do.
+static void lk_slots() {
+    static const int gap[] = {6, 7, 8, 9, 14, 17, 19, 26, 29, 30, 37, 52, 60};
+    for (uint32_t a = 0x80110000u; a < 0x80130000u; a += 4) {
+        const uint32_t no = LD32(a + 24), yes = LD32(a + 4);
+        if (yes >> 20 != 0x800 || no >> 20 != 0x800 || no == yes) continue;
+        bool table = true;
+        for (int i = 1, g = 0; i <= 60 && table; i++) { const bool hole = g < 13 && gap[g] == i; if (hole) g++; table = LD32(a + i * 4) == (hole ? no : yes); }
+        if (table) for (const lk2::Placed& p : custom::s_gave.cards) if (p.slot <= 60) ST32(a + p.slot * 4, yes);
+    }
+}
+#define SETF(c, n, v) ((c)->f[n].d = (c)->ps1[n] = (v))
+// A texture's record, as the game makes them (0x800A09BC).
+static uint32_t lk_texture(CPU* c, uint32_t rec, uint32_t g) {
+    const CPU keep = *c; const uint8_t wrap = LD8(g + 20), lod = LD8(g + 21);
+    ST32(rec, 1); ST32(rec + 8, LD16(g + 8)); ST32(rec + 12, LD16(g + 12)); ST32(rec + 16, LD16(g + 14)); ST32(rec + 20, g);
+    c->r[3] = rec + 24; c->r[4] = g + 32; c->r[5] = LD16(g + 12); c->r[6] = LD16(g + 14); c->r[7] = LD8(g + 10); c->r[8] = wrap >> 6; c->r[9] = wrap >> 4 & 3; c->r[10] = (lod & 15) != 0; fn_800DE090(c);
+    if (lod & 15) { c->r[3] = rec + 24; c->r[4] = lod >> 5; c->r[5] = lod >> 4 & 1; c->r[6] = 1; c->r[7] = 1; c->r[8] = 0; SETF(c, 1, 0.0); SETF(c, 2, lod & 15); SETF(c, 3, 0.0); fn_800DE34C(c); }
+    *c = keep; return rec;
 }
 static const bool s_row = [] {
     host_ui::g_row = {36, 226, 152, 48, 26, 0x1E7A32F0, 0x1E7A3240, 0x8E2A2AF0, 0x8E2A2A40, 0xE8E8E8FF, 0xFFFFFFFF, 25, true, "PC Settings"};
@@ -16,7 +42,17 @@ static const bool s_row = [] {
     static const char* const outfits[] = {"Red (original)", "Blue", "Green", "Yellow"};
     host_ui::Choice& c = host_ui::g_choices[0];
     c.key = "outfit"; c.label = "Katia's outfit"; c.names = outfits; c.count = 4;
+    static const char* const who[] = {"Katia"};
+    host_ui::Choice& w = host_ui::g_choices[1];
+    w.key = "character"; w.label = "Play as"; w.names = who; w.count = 1;
     host_ui::g_choices_note = "The colours of the two-player mode. Changes at once.";
+    host_ui::g_early = [] {
+        host_ui::Choice& c = host_ui::g_choices[1]; custom::early(1, c);
+        if (c.count < 2) c.count = 0; else host_ui::g_choices_note = "Both change at once, and in the story's scenes too.";
+        person::G = {1, "katia", fn_80040440, lk_texture};
+    };
+    disc::g_ready = [] { custom::install(); };
+    disc::g_loaded = lk_slots;
     return true;
 }();
 static float ldf(CPU* c, uint32_t a) { return (float)LDF32(a); }
@@ -72,9 +108,18 @@ extern "C" void lk_options(CPU* c) {
 // The list of what to draw is about to be made (0x8001D2A4): the angle it goes by.
 // The free camera leaves nothing out, however far.
 extern "C" void lk_draw_list(CPU* c) {
+    custom::give(c, 0x8019DBB8u, 119, fn_8005EB4C); person::frame(c);
     const bool free = host_ui::free_on();
     STF32(0x802CA81Cu, free ? 4.0f : cull_angle(LD32(c->r[13] - 32760) + 176));
     STF32(0x802CA868u, free ? 1e14f : 1e10f);
+}
+
+// A model is about to be drawn (0x8001CE98; obj: what has it): the player's own, or theirs in
+// a shop or a scene. In the two-player mode only player one is changed.
+extern "C" uint32_t lk_model(CPU* c, uint32_t h, uint32_t obj) {
+    const int pick = host_ui::g_choices[1].value; if (pick < 1) return h;
+    const lk2::Mod* m = custom::person(pick - 1); const person::Who katia{"katia"};
+    return m ? person::swap(c, h, obj == 0x80187740u, "katia", katia, {"", m}, LD8(0x80173B18u + 6) == 0) : h;
 }
 
 // The view is about to be built (0x8000E10C): from the free camera, if there is one. What the
@@ -97,6 +142,7 @@ extern "C" void lk_box_out(CPU* c) {
 // for a loop's turn it ran the console out of time and the frame rate down.
 extern "C" void lk_find(CPU* c) {
     uint32_t id = c->r[3] & 0xFFFFu;
+    if (id >= person::kIds) { auto it = person::s_tex.find(id); c->r[3] = it == person::s_tex.end() ? 0 : it->second; return; }
     // The records are textures. Katia's is 0 and her outfits for the two-player mode are 1 to
     // 3, always loaded; that mode (the byte) sees to its own.
     if (id == 0 && LD8(0x80173B18u + 6) == 0) id = (uint32_t)host_ui::g_choices[0].value.load();

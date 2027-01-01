@@ -92,8 +92,9 @@ void mem_init() {
     g_mem = (uint8_t*)p;
     // Plus a guard of zeros past the end: a read that runs a little beyond RAM (a
     // paired-single load at the top of the arena) gets nothing on the hardware and zeros
-    // in Dolphin, not a fault. A megabyte, short of where a page table's window begins.
-    if (!plat_commit(g_mem, RAM_SIZE + 0x100000)) fatal("mem commit failed");
+    // in Dolphin, not a fault. A megabyte of that; a game's own code may keep things of its
+    // own past it, up to the 32 MB that an address reaches.
+    if (!plat_commit(g_mem, MEM_END)) fatal("mem commit failed");
     if (!plat_commit(g_mem + LC_BASE, LC_SIZE)) fatal("lc commit failed");
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
 }

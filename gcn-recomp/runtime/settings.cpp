@@ -96,7 +96,7 @@ static void save() {
     if (!f) return;
     fprintf(f, "mode=%d\nwindow=%dx%d\nfullscreen=%dx%d\nwide=%d\nscale=%d\naa=%d\nvsync=%d\nsmooth=%d\nmouse_camera=%d\nsensitivity=%d\ninvert_y=%d\ninvert_x=%d\nfree_freeze=%d\nfree_hud=%d\nfree_fog=%d\nfree_sky=%d\nfree_speed=%d\n",
             V.mode, V.win_w, V.win_h, V.full_w, V.full_h, V.wide, V.scale, V.aa, V.vsync, V.smooth, V.mouse_cam, V.sens, V.invert_y, V.invert_x, V.free_freeze, V.free_hud, V.free_fog, V.free_sky, V.free_speed);
-    for (const host_ui::Choice& c : host_ui::g_choices) if (c.count) fprintf(f, "%s=%d\n", c.key, c.value.load());
+    for (const host_ui::Choice& c : host_ui::g_choices) if (c.count) fprintf(f, "%s=%d\n%s_name=%s\n", c.key, c.value.load(), c.key, c.names[c.value]);
     fprintf(f, "# bindings: two for the keyboard and mouse, one for the controller (0: none)\n");
     for (int i = 0; i < kActions; i++) fprintf(f, "bind_%s=%d,%d,%d\n", kIds[i], B.key[i][0], B.key[i][1], B.pad[i]);
     const bool ok = fclose(f) == 0;
@@ -116,7 +116,9 @@ void load(const char* path) {
         num("mode", V.mode, 0, 2); num("scale", V.scale, 1, 8); num("aa", V.aa, 0, 3); num("sensitivity", V.sens, 1, 50);
         flag("wide", V.wide); flag("vsync", V.vsync); flag("smooth", V.smooth); flag("mouse_camera", V.mouse_cam);
         flag("invert_y", V.invert_y); flag("invert_x", V.invert_x);
-        for (host_ui::Choice& c : host_ui::g_choices) if (c.count) { int v = c.value; num(c.key, v, 0, c.count - 1); c.value = v; }
+        for (host_ui::Choice& c : host_ui::g_choices) if (c.count) { int v = c.value; num(c.key, v, 0, c.count - 1); c.value = v;
+            // By name too: what there is to choose from may have changed since.
+            if (const size_t k = strlen(c.key); !strncmp(line, c.key, k) && !strncmp(line + k, "_name=", 6)) { std::string n = line + k + 6; while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back(); int at = -1; for (int i = 0; i < c.count; i++) if (n == c.names[i] && (at < 0 || i == c.value)) at = i; c.value = std::max(at, 0); } }
         flag("free_freeze", V.free_freeze); flag("free_hud", V.free_hud); flag("free_fog", V.free_fog); flag("free_sky", V.free_sky); num("free_speed", V.free_speed, 500, 400000);
         if (sscanf(line, "window=%dx%d", &a, &b) == 2 && a >= 320 && b >= 240 && a <= 16384 && b <= 16384) { V.win_w = a; V.win_h = b; }
         if (sscanf(line, "fullscreen=%dx%d", &a, &b) == 2 && a >= 0 && b >= 0) { V.full_w = a; V.full_h = b; }

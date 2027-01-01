@@ -47,6 +47,7 @@ struct Choice {
 };
 extern Choice g_choices[2];        // count 0: not there
 extern const char* g_choices_note; // a line under them
+extern void (*g_early)();           // the glue's, before the settings are read: to add to the choices
 
 // ---- a row of ours at the end of the game's own Options menu ----
 // The game's hook, once per frame of its Options screen: where the cursor is, which row is

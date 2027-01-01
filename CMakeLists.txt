@@ -29,3 +29,15 @@ endif()
 if(TARGET lostkingdoms1_bench)
   set_target_properties(lostkingdoms1_bench PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()
+
+# Custom cards and characters (src/custom.h, src/person.h), with the library that makes them,
+# which is the creator's: https://github.com/HallowSL/Lost-Kingdoms-Creator
+file(GLOB kit ${CMAKE_SOURCE_DIR}/kit/*.cpp)
+add_library(lkkit STATIC ${kit})
+target_compile_features(lkkit PUBLIC cxx_std_20)
+target_include_directories(lkkit PUBLIC ${CMAKE_SOURCE_DIR}/kit)
+foreach(t lostkingdoms1 lostkingdoms1_bench)
+  if(TARGET ${t})
+    target_link_libraries(${t} PRIVATE lkkit)
+  endif()
+endforeach()

@@ -276,8 +276,8 @@ static std::unordered_map<uint32_t, EfbCopyEntry> g_efb_copies;  // by address
 // rewrites the region and costs a few kilobytes a frame per copy.
 static uint64_t efb_copy_fingerprint(uint32_t addr, uint32_t w, uint32_t h) {
     uint32_t n = w * h / 2;
-    if (addr >= RAM_SIZE) return 0;
-    if (n > RAM_SIZE - addr) n = RAM_SIZE - addr;
+    if (addr >= MEM_END) return 0;
+    if (n > MEM_END - addr) n = MEM_END - addr;
     const uint8_t* p = mem_ptr(0x80000000u | addr);
     const uint32_t head = n < 4096 ? n : 4096;
     uint64_t h64 = hash_bytes(p, head, n);
@@ -438,7 +438,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
     }
-    if (addr + total > RAM_SIZE) return {0, false};
+    if (addr + total > MEM_END) return {0, false};
     const uint8_t* src = phys_ptr(addr);
 
     // The texels are checked once per frame, on the assumption that the game does not
